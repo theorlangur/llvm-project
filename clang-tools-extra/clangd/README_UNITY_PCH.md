@@ -1,5 +1,7 @@
 # clangd Unity-Build & Hierarchical PCH Extension (`nov2026`)
 
+> For architecture internals, IDE/VSIX (`.vcxproj`/`.sln`) integration details, and agent onboarding, see [`AGENT_PROJECT_GUIDE.md`](../../AGENT_PROJECT_GUIDE.md).
+
 ## Overview
 Built on LLVM `llvmorg-23.1.6`, this branch extends `clangd` for large legacy C++ unity-build codebases using hierarchical `stdafx`-style precompiled headers—without preprocessing `compile_commands.json`:
 - **`UnityProjectCDB`**: Automatically discovers unity translation units, hierarchical parent-to-child PCH chains, and both `#pragma once` and `#ifndef`-guarded headers from standard `compile_commands.json` (passing non-unity projects through transparently). Also handles projects using CMake `target_precompile_headers` (`cmake_pch` wrappers), `-include-pch`, or `clang-cl` `/Yu`/`/Yc`/`/Fp` by stripping external `.pch` flags and unwrapping PCH headers cleanly.
