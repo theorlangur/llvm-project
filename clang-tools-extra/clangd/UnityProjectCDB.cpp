@@ -495,20 +495,23 @@ tooling::CompileCommand stripTargetAndOutputArgs(
       continue;
 
     if (ClangCL) {
-      if ((S == "/Fo:" || S == "-Fo:" || S == "/Fd:" || S == "-Fd:") &&
+      if ((S == "/Fo:" || S == "-Fo:" || S == "/Fd:" || S == "-Fd:" ||
+           S == "/Tc" || S == "-Tc" || S == "/Tp" || S == "-Tp") &&
           I + 1 < Orig.CommandLine.size() && Orig.CommandLine[I + 1] != "--") {
         ++I;
         continue;
       }
       if (S.starts_with("/Fo") || S.starts_with("-Fo") ||
           S.starts_with("/Fd") || S.starts_with("-Fd") || S == "/bigobj" ||
-          S == "-bigobj" || S.starts_with("/Tc") || S.starts_with("/Tp")) {
+          S == "-bigobj" || S == "/TC" || S == "-TC" || S == "/TP" ||
+          S == "-TP" || S.starts_with("/Tc") || S.starts_with("-Tc") ||
+          S.starts_with("/Tp") || S.starts_with("-Tp")) {
         continue;
       }
     }
 
     // Skip the original unity source file argument.
-    if (llvm::sys::path::filename(S) == OrigFilename) {
+    if (llvm::sys::path::filename(S).equals_insensitive(OrigFilename)) {
       std::string Resolved = resolveRelativeTo(Orig.Directory, S);
       if (pathEqual(Resolved, OrigFileNorm))
         continue;
@@ -587,8 +590,10 @@ void appendIncludeArg(std::vector<std::string> &CmdLine, PathRef Header,
 void appendHeaderTypeAndTarget(std::vector<std::string> &CmdLine, PathRef Target,
                                bool ClangCL) {
   if (ClangCL) {
-    CmdLine.push_back("/clang:-x");
-    CmdLine.push_back("/clang:c++-header");
+    // Pass /TP rather than /clang:-x /clang:c++-header because clang-cl appends
+    // /clang: arguments after '-- <input>', where -x has no effect.
+    CmdLine.push_back("/TP");
+    CmdLine.push_back("/clang:-Wno-pragma-once-outside-header");
     CmdLine.push_back("/c");
     CmdLine.push_back(Target.str());
   } else {
@@ -1018,13 +1023,14 @@ UnityProjectCDB::loadConfig(PathRef SourceRoot) const {
 
 void UnityProjectCDB::onBaseCommandsChanged(
     const std::vector<std::string> &Files) {
-  scanFiles(Files);
-  OnCommandChanged.broadcast(Files);
+  std::vector<std::string> Affected = scanFiles(Files);
+  OnCommandChanged.broadcast(std::move(Affected));
 }
 
-void UnityProjectCDB::scanFiles(llvm::ArrayRef<std::string> Files) {
+std::vector<std::string>
+UnityProjectCDB::scanFiles(llvm::ArrayRef<std::string> Files) {
   if (!Opts.Enabled || !Base || Files.empty())
-    return;
+    return {Files.begin(), Files.end()};
 
   std::string SourceRoot;
   if (auto PI = Base->getProjectInfo(Files.front()))
@@ -1141,7 +1147,7 @@ void UnityProjectCDB::scanFiles(llvm::ArrayRef<std::string> Files) {
     }
     if (FirstForRoot)
       OnPCHAnnounce.broadcast({});
-    return;
+    return {Files.begin(), Files.end()};
   }
 
   for (UnityEntry &U : UnityEntries)
@@ -1258,7 +1264,8 @@ void UnityProjectCDB::scanFiles(llvm::ArrayRef<std::string> Files) {
       CppCmd.Filename = Cpp;
       appendIncludeArg(CppCmd.CommandLine, U.OwnerStdafx, U.ClangCL);
       appendCppTarget(CppCmd.CommandLine, Cpp, U.ClangCL);
-      NewCppToInfo.try_emplace(Cpp, CppMapping{std::move(CppCmd), U.OwnerStdafx});
+      NewCppToInfo.try_emplace(
+          Cpp, CppMapping{std::move(CppCmd), U.OwnerStdafx, U.UnityPath});
 
       std::string Dir = normalizePath(llvm::sys::path::parent_path(Cpp));
       NewDirToFallback.try_emplace(
@@ -1289,7 +1296,7 @@ void UnityProjectCDB::scanFiles(llvm::ArrayRef<std::string> Files) {
       DynSpec.UmbrellaHeader = Stdafx;
       DynSpec.StopBeforeHeader = H;
       DynSpec.BuildCommand = U.BaseCmd;
-      DynSpec.BuildCommand.Filename = H + ".__clangd_ghost__.cpp";
+      DynSpec.BuildCommand.Filename = H + ".__clangd_ghost__.hpp";
       if (!ParentPCH.empty())
         appendIncludeArg(DynSpec.BuildCommand.CommandLine, ParentPCH,
                          U.ClangCL);
@@ -1302,6 +1309,22 @@ void UnityProjectCDB::scanFiles(llvm::ArrayRef<std::string> Files) {
     }
   }
 
+  std::vector<std::string> AffectedFiles;
+  llvm::StringSet<> SeenAffected;
+  auto AddAffected = [&](PathRef P) {
+    std::string Norm = normalizePath(P);
+    if (SeenAffected.insert(Norm).second)
+      AffectedFiles.push_back(std::move(Norm));
+  };
+  for (const std::string &F : Files)
+    AddAffected(F);
+  for (const auto &P : NewCppToInfo)
+    AddAffected(P.first());
+  for (const auto &P : NewHeaderToInfo)
+    AddAffected(P.first());
+  for (const std::string &S : OrderedStdafxs)
+    AddAffected(S);
+
   {
     std::unique_lock<std::shared_mutex> Lock(Mu);
     for (auto &P : NewUnityToPCH)
@@ -1313,14 +1336,20 @@ void UnityProjectCDB::scanFiles(llvm::ArrayRef<std::string> Files) {
     for (auto &P : NewStaticPCHSpecs)
       StaticPCHSpecs[P.first()] = std::move(P.second);
     for (auto &P : NewDirToFallback)
-      DirToFallback.try_emplace(P.first(), std::move(P.second));
+      DirToFallback[P.first()] = std::move(P.second);
     for (const std::string &S : OrderedStdafxs)
       TrackedUmbrellas.insert(S);
     if (!SourceRoot.empty())
       KnownSourceRoots.insert(normalizePath(SourceRoot));
     LoadedConfigPath = Cfg.ConfigPath;
-    for (const std::string &F : Files)
-      LastScannedFiles.push_back(F);
+    for (const std::string &F : Files) {
+      std::string NormF = normalizePath(F);
+      bool AlreadyTracked = llvm::any_of(LastScannedFiles, [&](const std::string &E) {
+        return pathEqual(E, NormF);
+      });
+      if (!AlreadyTracked)
+        LastScannedFiles.push_back(std::move(NormF));
+    }
     for (const PCHSpec &S : AnnouncedStaticPCHs) {
       auto It = llvm::find_if(LastAnnouncedStaticPCHs, [&](const PCHSpec &E) {
         return pathEqual(E.PCHHeader, S.PCHHeader);
@@ -1337,6 +1366,7 @@ void UnityProjectCDB::scanFiles(llvm::ArrayRef<std::string> Files) {
       AnnouncedStaticPCHs.size(), UnityEntries.size(), NewCppToInfo.size(),
       NewHeaderToInfo.size());
   OnPCHAnnounce.broadcast(std::move(AnnouncedStaticPCHs));
+  return AffectedFiles;
 }
 
 void UnityProjectCDB::replayPCHAnnounce() const {
@@ -1353,7 +1383,20 @@ void UnityProjectCDB::replayPCHAnnounce() const {
     OnPCHAnnounce.broadcast(std::move(Specs));
 }
 
+void UnityProjectCDB::revalidateChangedCDBFile(PathRef File) const {
+  if (Base)
+    Base->revalidateChangedCDBFile(File);
+}
+
 void UnityProjectCDB::notifyFileChanged(PathRef File) {
+  llvm::StringRef FName = llvm::sys::path::filename(File);
+  if (FName.equals_insensitive("compile_commands.json") ||
+      FName.equals_insensitive("compile_flags.txt")) {
+    if (Base)
+      Base->revalidateChangedCDBFile(File);
+    return;
+  }
+
   std::string Norm = normalizePath(File);
   std::vector<std::string> ToRescan;
   {
@@ -1367,8 +1410,50 @@ void UnityProjectCDB::notifyFileChanged(PathRef File) {
   }
   if (!ToRescan.empty()) {
     log("(UnityCDB) File {0} changed; refreshing unity/PCH mappings", Norm);
-    scanFiles(ToRescan);
+    std::vector<std::string> Affected = scanFiles(ToRescan);
+    if (!Affected.empty())
+      OnCommandChanged.broadcast(std::move(Affected));
   }
+}
+
+std::optional<std::string>
+UnityProjectCDB::getContainingTUForHeader(PathRef Header) const {
+  if (!Opts.Enabled || !isHeaderExtension(Header))
+    return std::nullopt;
+  std::string Norm = normalizePath(Header);
+  llvm::StringRef Stem = llvm::sys::path::stem(Norm);
+  std::string Dir = normalizePath(llvm::sys::path::parent_path(Norm));
+  if (Stem.empty())
+    return std::nullopt;
+
+  ensureInitializedFor(Header);
+
+  std::shared_lock<std::shared_mutex> Lock(Mu);
+  std::string OwnerStdafx;
+  if (auto HIt = HeaderToInfo.find(Norm); HIt != HeaderToInfo.end())
+    OwnerStdafx = HIt->second.Spec.UmbrellaHeader;
+
+  int BestScore = -1;
+  std::string BestTU;
+  for (const auto &Entry : CppToInfo) {
+    if (!llvm::sys::path::stem(Entry.first()).equals_insensitive(Stem))
+      continue;
+    int Score = 0;
+    std::string CppDir =
+        normalizePath(llvm::sys::path::parent_path(Entry.first()));
+    if (pathEqual(CppDir, Dir))
+      Score += 2;
+    if (!OwnerStdafx.empty() &&
+        pathEqual(Entry.second.OwnerStdafx, OwnerStdafx))
+      Score += 1;
+    if (Score > BestScore) {
+      BestScore = Score;
+      BestTU = Entry.second.OwnerUnityTU;
+    }
+  }
+  if (BestTU.empty())
+    return std::nullopt;
+  return BestTU;
 }
 
 void UnityProjectCDB::ensureInitializedFor(PathRef File) const {

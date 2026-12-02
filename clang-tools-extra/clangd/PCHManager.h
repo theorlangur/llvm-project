@@ -134,6 +134,7 @@ class PCHManager {
     PCHItem(PCHSpec S) : Spec(std::move(S)) {}
 
     unsigned invalidate();
+    void dropSnapshotCascade();
     bool isIncludeStateDifferent(StringRef Path, FSType &VFS,
                                  bool CheckMD5);
     bool isAnyIncludeStateDifferent(FSType &VFS, PathRef WorkspaceRoot,
@@ -171,6 +172,7 @@ class PCHManager {
 
     std::atomic<State> ItemState{State::Rebuild};
     int Version = 0;
+    uint64_t LastCmdHash = 0;
     bool Dynamic = false;
     std::atomic<uint64_t> LastUsedSeq{0};
 
@@ -271,8 +273,9 @@ private:
   void debounceLoop();
   void analyzePCHDependencies(std::vector<PCHSpec> PCHSpecs);
   unsigned invalidateAffectedPCH(const std::vector<std::string> &ChangedFiles,
-                                 FSType FS);
-  void rebuildInvalidatedPCH(unsigned Total, FSType FS);
+                                 FSType FS, bool CheckCommandHashes = false);
+  bool dropSnapshotsForChangedFile(PathRef NormFile);
+  void rebuildInvalidatedPCH(FSType FS);
   void updateAllHeaders();
   bool rebuildPCH(shared_pch_item Item, FSType FS);
   void evictDynamicPCHsIfNeeded();
@@ -317,8 +320,9 @@ private:
   llvm::StringSet<> AllUsedHeaders;
   mutable std::shared_timed_mutex UsedHeadersLock;
 
+  mutable std::mutex ProgressMu;
   unsigned Total = 0;
-  std::atomic<unsigned> Complete{0};
+  unsigned Complete = 0;
 
   mutable PCHBuiltEvent OnPCHBuilt;
 

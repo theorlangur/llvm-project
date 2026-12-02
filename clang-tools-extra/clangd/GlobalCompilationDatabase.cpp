@@ -204,6 +204,25 @@ public:
 private:
   // Updates `CDB` from disk state. Returns false on failure.
   bool load(llvm::vfs::FileSystem &FS);
+
+public:
+  void invalidateForReload(PathRef ChangedFile) {
+    std::lock_guard<std::mutex> Lock(Mu);
+    CachePopulatedAt = stopwatch::time_point::min();
+    NoCDBAt.store(stopwatch::time_point::min().time_since_epoch().count());
+    llvm::SmallString<256> CanonChanged(ChangedFile);
+    llvm::sys::path::native(CanonChanged);
+    llvm::sys::path::remove_dots(CanonChanged, /*remove_dot_dot=*/true);
+    for (CachedFile *CF :
+         {&CompileCommandsJson, &BuildCompileCommandsJson, &CompileFlagsTxt}) {
+      if (pathEqual(CF->Path, CanonChanged) ||
+          llvm::sys::path::filename(CF->Path).equals_insensitive(
+              llvm::sys::path::filename(CanonChanged))) {
+        CF->ModifiedTime = {};
+        CF->Size = CachedFile::NoFileCached;
+      }
+    }
+  }
 };
 
 DirectoryBasedGlobalCompilationDatabase::DirectoryCache::CachedFile::LoadResult
@@ -748,6 +767,50 @@ bool DirectoryBasedGlobalCompilationDatabase::blockUntilIdle(
   return Broadcaster->blockUntilIdle(Timeout);
 }
 
+void DirectoryBasedGlobalCompilationDatabase::revalidateChangedCDBFile(
+    PathRef File) const {
+  llvm::StringRef FName = llvm::sys::path::filename(File);
+  if (!FName.equals_insensitive("compile_commands.json") &&
+      !FName.equals_insensitive("compile_flags.txt"))
+    return;
+
+  llvm::SmallString<256> FileDir(llvm::sys::path::parent_path(File));
+  if (FileDir.empty())
+    return;
+  std::vector<DirectoryCache *> ToCheck;
+  {
+    std::lock_guard<std::mutex> Lock(DirCachesMutex);
+    auto CollectIfPresent = [&](llvm::StringRef Dir) {
+      if (Dir.empty())
+        return;
+      auto It = DirCaches.find(maybeCaseFoldPath(Dir));
+      if (It != DirCaches.end())
+        ToCheck.push_back(&It->second);
+    };
+    CollectIfPresent(FileDir);
+    if (FName.equals_insensitive("compile_commands.json") &&
+        llvm::sys::path::filename(FileDir).equals_insensitive("build")) {
+      CollectIfPresent(llvm::sys::path::parent_path(FileDir));
+    }
+    if (Opts.CompileCommandsDir)
+      CollectIfPresent(*Opts.CompileCommandsDir);
+  }
+  for (DirectoryCache *Cache : ToCheck) {
+    Cache->invalidateForReload(File);
+    bool ShouldBroadcast = true;
+    auto CDB = Cache->get(Opts.TFS, ShouldBroadcast,
+                          std::chrono::steady_clock::time_point::max(),
+                          std::chrono::steady_clock::time_point::max());
+    if (CDB && ShouldBroadcast) {
+      CDBLookupResult Result;
+      Result.CDB = std::move(CDB);
+      Result.PI.SourceRoot = Cache->Path;
+      Result.PI.ClangdCacheDir = Opts.ClangdCacheDir;
+      broadcastCDB(std::move(Result));
+    }
+  }
+}
+
 std::optional<ProjectInfo>
 DirectoryBasedGlobalCompilationDatabase::getProjectInfo(PathRef File) const {
   CDBLookupRequest Req;
@@ -927,6 +990,16 @@ std::optional<PCHSpec> DelegatingCDB::getPCHSpec(PathRef File) const {
   if (!Base)
     return std::nullopt;
   return Base->getPCHSpec(File);
+}
+
+std::optional<std::string>
+DelegatingCDB::getContainingTUForHeader(PathRef Header) const {
+  return Base ? Base->getContainingTUForHeader(Header) : std::nullopt;
+}
+
+void DelegatingCDB::revalidateChangedCDBFile(PathRef File) const {
+  if (Base)
+    Base->revalidateChangedCDBFile(File);
 }
 
 void DelegatingCDB::replayPCHAnnounce() const {

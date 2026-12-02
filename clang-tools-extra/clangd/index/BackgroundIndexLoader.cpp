@@ -74,7 +74,7 @@ BackgroundIndexLoader::loadShard(PathRef StartSourceFile, PathRef DependentTU) {
       continue;
     }
     // A shard contains only edges for non main-file sources.
-    if (*AbsPath != StartSourceFile) {
+    if (!pathEqual(*AbsPath, StartSourceFile)) {
       Edges.push_back(*AbsPath);
       continue;
     }

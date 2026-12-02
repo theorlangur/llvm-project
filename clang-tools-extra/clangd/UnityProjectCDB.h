@@ -68,18 +68,24 @@ public:
   bool blockUntilIdle(Deadline D) const override;
 
   std::optional<PCHSpec> getPCHSpec(PathRef File) const override;
+  std::optional<std::string>
+  getContainingTUForHeader(PathRef Header) const override;
+  void revalidateChangedCDBFile(PathRef File) const override;
   void replayPCHAnnounce() const override;
 
   /// Explicitly scans \p Files (used by CDB broadcast watcher and unit tests).
-  void scanFiles(llvm::ArrayRef<std::string> Files);
+  /// Returns all original and synthesized files affected by the scan.
+  std::vector<std::string> scanFiles(llvm::ArrayRef<std::string> Files);
 
-  /// Re-scans mappings if \p File is a tracked unity TU or umbrella header.
+  /// Re-scans mappings if \p File is a tracked unity TU, umbrella header,
+  /// config file, or compilation database file.
   void notifyFileChanged(PathRef File);
 
 private:
   struct CppMapping {
     tooling::CompileCommand Command;
     std::string OwnerStdafx;
+    std::string OwnerUnityTU;
   };
   struct HeaderMapping {
     tooling::CompileCommand Command;

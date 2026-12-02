@@ -14,7 +14,9 @@
 #include "PCHManager.h"
 #include "ParsedAST.h"
 #include "TUScheduler.h"
+#include "URI.h"
 #include "UnityProjectCDB.h"
+#include "XRefs.h"
 #include "fuzzy_sw/fuzzy_sw.hpp"
 #include "index/Index.h"
 #include "index/MemIndex.h"
@@ -43,13 +45,24 @@ namespace clang {
 namespace clangd {
 namespace {
 
+std::string normalizeTestPath(llvm::StringRef P) {
+  llvm::SmallString<256> Buf(P);
+  llvm::sys::path::native(Buf);
+  llvm::sys::path::remove_dots(Buf, /*remove_dot_dot=*/true);
+  return normalizePathDriveLetter(Buf);
+}
+
+std::string toIncludeSlashPath(llvm::StringRef P) {
+  return llvm::sys::path::convert_to_slash(P);
+}
+
 class TempDir {
 public:
   TempDir(llvm::StringRef Prefix) {
     llvm::SmallString<128> P;
     std::error_code EC = llvm::sys::fs::createUniqueDirectory(Prefix, P);
     EXPECT_FALSE(EC);
-    PathStr = P.str().str();
+    PathStr = normalizeTestPath(P);
   }
   ~TempDir() {
     if (!PathStr.empty())
@@ -58,7 +71,7 @@ public:
   std::string path(llvm::StringRef Rel) const {
     llvm::SmallString<128> P(PathStr);
     llvm::sys::path::append(P, Rel);
-    return P.str().str();
+    return normalizeTestPath(P);
   }
   std::string root() const { return PathStr; }
 
@@ -109,14 +122,15 @@ TEST(UnityPCHTests, UnityProjectCDBDiscoveryAndFallback) {
 
   llvm::json::Array DB;
   for (const std::string &TU : {UnityCore, UnityApp, Standalone}) {
-    std::string Cmd = "clang++ -std=c++20 -I" + Tmp.path("src") + " -c " + TU;
+    llvm::json::Array Args{"clang++", "-std=c++20", "-I" + Tmp.path("src"),
+                           "-c", TU};
     DB.push_back(llvm::json::Object{
         {"directory", BuildDir},
-        {"command", Cmd},
+        {"arguments", std::move(Args)},
         {"file", TU},
     });
   }
-  writeFileText(BuildDir + "/compile_commands.json",
+  writeFileText(Tmp.path("build/compile_commands.json"),
                 llvm::formatv("{0:2}", llvm::json::Value(std::move(DB))).str());
 
   RealThreadsafeFS TFS;
@@ -154,7 +168,7 @@ TEST(UnityPCHTests, UnityProjectCDBDiscoveryAndFallback) {
   // Querying app/stdafx.hpp returns its parent PCH spec (core/stdafx.hpp).
   auto AppStdafxParent = UnityCDB.getPCHSpec(AppStdafx);
   ASSERT_TRUE(AppStdafxParent.has_value());
-  EXPECT_EQ(AppStdafxParent->PCHHeader, CoreStdafx);
+  EXPECT_TRUE(pathEqual(AppStdafxParent->PCHHeader, CoreStdafx));
   EXPECT_TRUE(AppStdafxParent->ParentPCHHeader.empty());
 
   // Level-1 core/stdafx.hpp has no parent PCH.
@@ -198,15 +212,15 @@ TEST(UnityPCHTests, HierarchicalAndDynamicPCHWithPersistence) {
   auto WriteCDB = [&](llvm::StringRef ExtraFlag) {
     llvm::json::Array DB;
     for (const std::string &TU : {UnityCore, UnityApp}) {
-      std::string Cmd = "clang++ -std=c++20 " + ExtraFlag.str() + " -I" +
-                        Tmp.path("src") + " -c " + TU;
+      llvm::json::Array Args{"clang++", "-std=c++20", ExtraFlag.str(),
+                             "-I" + Tmp.path("src"), "-c", TU};
       DB.push_back(llvm::json::Object{
           {"directory", BuildDir},
-          {"command", Cmd},
+          {"arguments", std::move(Args)},
           {"file", TU},
       });
     }
-    writeFileText(BuildDir + "/compile_commands.json",
+    writeFileText(Tmp.path("build/compile_commands.json"),
                   llvm::formatv("{0:2}", llvm::json::Value(std::move(DB))).str());
   };
   WriteCDB("-DTEST_VER=1");
@@ -249,12 +263,12 @@ TEST(UnityPCHTests, HierarchicalAndDynamicPCHWithPersistence) {
     PCHManager::PCHAccess DynAccess;
     for (int Attempt = 0; Attempt < 200; ++Attempt) {
       DynAccess = Mgr.tryFindPCH(AppWorld, *CmdWorld);
-      if (DynAccess && DynAccess.filename() == AppWorld)
+      if (DynAccess && pathEqual(DynAccess.filename(), AppWorld))
         break;
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     ASSERT_TRUE(bool(DynAccess));
-    EXPECT_EQ(DynAccess.filename(), AppWorld);
+    EXPECT_TRUE(pathEqual(DynAccess.filename(), AppWorld));
 
     // Parse world.hpp using the dynamic PCH in isolation: PreWorldType must be
     // visible while PostWorldOnlyType must NOT be visible.
@@ -347,13 +361,16 @@ TEST(FuzzySWTests, ScalarSIMDAndWorkspaceSymbolCache) {
   EXPECT_EQ(ParRes[0].target, "aurora::WorldState");
 
   // Verify SwapIndex generation & WorkspaceSymbolCache snapshot lifecycle.
-  auto MakeIdx = [](llvm::StringRef Name) {
+  TempDir WsTmp("fuzzy-ws-test");
+  std::string WorldFile = WsTmp.path("world.hpp");
+  std::string WorldURI = URI::createFile(WorldFile).toString();
+  auto MakeIdx = [&](llvm::StringRef Name) {
     SymbolSlab::Builder B;
     Symbol S;
     S.ID = SymbolID(Name);
     S.Name = Name;
     S.Scope = "aurora::";
-    S.Definition.FileURI = "file:///workspace/world.hpp";
+    S.Definition.FileURI = WorldURI.c_str();
     S.CanonicalDeclaration = S.Definition;
     B.insert(S);
     return MemIndex::build(std::move(B).build(), RefSlab(), RelationSlab());
@@ -362,22 +379,22 @@ TEST(FuzzySWTests, ScalarSIMDAndWorkspaceSymbolCache) {
   SwapIndex Idx(MakeIdx("WorldOne"));
   WorkspaceSymbolCache Cache;
   WorkspaceSymbolOptions WSOpts;
-  auto Res1 = getWorkspaceSymbolsV2("WorldOne", 10, &Idx, "/workspace",
+  auto Res1 = getWorkspaceSymbolsV2("WorldOne", 10, &Idx, WsTmp.root(),
                                     Matcher, WSOpts, &Cache);
   ASSERT_TRUE(bool(Res1));
   ASSERT_EQ(Res1->size(), 1u);
   EXPECT_EQ((*Res1)[0].name, "WorldOne");
 
-  auto Snap1 = Cache.getOrRebuild(&Idx, "/workspace");
-  auto Snap2 = Cache.getOrRebuild(&Idx, "/workspace");
+  auto Snap1 = Cache.getOrRebuild(&Idx, WsTmp.root());
+  auto Snap2 = Cache.getOrRebuild(&Idx, WsTmp.root());
   EXPECT_EQ(Snap1.get(), Snap2.get());
 
   // Swapping index bumps generation and invalidates snapshot cleanly.
   Idx.reset(MakeIdx("WorldTwo"));
-  auto Snap3 = Cache.getOrRebuild(&Idx, "/workspace");
+  auto Snap3 = Cache.getOrRebuild(&Idx, WsTmp.root());
   EXPECT_NE(Snap1.get(), Snap3.get());
 
-  auto Res2 = getWorkspaceSymbolsV2("WorldTwo", 10, &Idx, "/workspace",
+  auto Res2 = getWorkspaceSymbolsV2("WorldTwo", 10, &Idx, WsTmp.root(),
                                     Matcher, WSOpts, &Cache);
   ASSERT_TRUE(bool(Res2));
   ASSERT_EQ(Res2->size(), 1u);
@@ -454,24 +471,24 @@ TEST(UnityPCHTests, ProjectWithActiveIncludePCHFlags) {
   std::string AppPost = Tmp.path("src/app/post.hpp");
   std::string AppImpl = Tmp.path("src/app/impl.cpp");
 
-  std::string CoreCMakePCH = BuildDir + "/CMakeFiles/core.dir/cmake_pch.hxx";
+  std::string CoreCMakePCH = Tmp.path("build/CMakeFiles/core.dir/cmake_pch.hxx");
   std::string CoreCMakePCHSrc =
-      BuildDir + "/CMakeFiles/core.dir/cmake_pch.hxx.cxx";
+      Tmp.path("build/CMakeFiles/core.dir/cmake_pch.hxx.cxx");
   std::string CoreCMakePCHBin =
-      BuildDir + "/CMakeFiles/core.dir/cmake_pch.hxx.pch";
+      Tmp.path("build/CMakeFiles/core.dir/cmake_pch.hxx.pch");
   std::string CoreUnity =
-      BuildDir + "/CMakeFiles/core.dir/Unity/unity_0_cxx.cxx";
+      Tmp.path("build/CMakeFiles/core.dir/Unity/unity_0_cxx.cxx");
 
-  std::string AppCMakePCH = BuildDir + "/CMakeFiles/app.dir/cmake_pch.hxx";
+  std::string AppCMakePCH = Tmp.path("build/CMakeFiles/app.dir/cmake_pch.hxx");
   std::string AppCMakePCHSrc =
-      BuildDir + "/CMakeFiles/app.dir/cmake_pch.hxx.cxx";
+      Tmp.path("build/CMakeFiles/app.dir/cmake_pch.hxx.cxx");
   std::string AppCMakePCHBin =
-      BuildDir + "/CMakeFiles/app.dir/cmake_pch.hxx.pch";
+      Tmp.path("build/CMakeFiles/app.dir/cmake_pch.hxx.pch");
   std::string AppUnity =
-      BuildDir + "/CMakeFiles/app.dir/Unity/unity_0_cxx.cxx";
+      Tmp.path("build/CMakeFiles/app.dir/Unity/unity_0_cxx.cxx");
 
   std::string ToolPCHHdr = Tmp.path("src/tools/tool_pch.hpp");
-  std::string ToolPCHBin = BuildDir + "/tool_pch.hpp.pch";
+  std::string ToolPCHBin = Tmp.path("build/tool_pch.hpp.pch");
   std::string ToolCpp = Tmp.path("src/tools/tool.cpp");
 
   writeFileText(CoreStdafx,
@@ -487,13 +504,17 @@ TEST(UnityPCHTests, ProjectWithActiveIncludePCHFlags) {
                 "#include \"app/post.hpp\"\n");
   writeFileText(AppImpl, "int call_app() { WorldThing w; return w.p.a; }\n");
 
-  writeFileText(CoreCMakePCH, "#include \"" + CoreStdafx + "\"\n");
+  writeFileText(CoreCMakePCH,
+                "#include \"" + toIncludeSlashPath(CoreStdafx) + "\"\n");
   writeFileText(CoreCMakePCHSrc, "/* CMake PCH TU */\n");
-  writeFileText(CoreUnity, "#include \"" + CoreImpl + "\"\n");
+  writeFileText(CoreUnity,
+                "#include \"" + toIncludeSlashPath(CoreImpl) + "\"\n");
 
-  writeFileText(AppCMakePCH, "#include \"" + AppStdafx + "\"\n");
+  writeFileText(AppCMakePCH,
+                "#include \"" + toIncludeSlashPath(AppStdafx) + "\"\n");
   writeFileText(AppCMakePCHSrc, "/* CMake PCH TU */\n");
-  writeFileText(AppUnity, "#include \"" + AppImpl + "\"\n");
+  writeFileText(AppUnity,
+                "#include \"" + toIncludeSlashPath(AppImpl) + "\"\n");
 
   writeFileText(ToolPCHHdr, "#pragma once\ninline int tool_helper() { return 7; }\n");
   writeFileText(ToolCpp, "int use_tool() { return tool_helper(); }\n");
@@ -503,41 +524,48 @@ TEST(UnityPCHTests, ProjectWithActiveIncludePCHFlags) {
   llvm::json::Array DB;
   DB.push_back(llvm::json::Object{
       {"directory", BuildDir},
-      {"command", "clang++ -std=c++20 -I" + Tmp.path("src") +
-                      " -Winvalid-pch -Xclang -emit-pch -Xclang -include "
-                      "-Xclang " + CoreCMakePCH + " -c " + CoreCMakePCHSrc},
+      {"arguments", llvm::json::Array{"clang++", "-std=c++20",
+                                      "-I" + Tmp.path("src"), "-Winvalid-pch",
+                                      "-Xclang", "-emit-pch", "-Xclang",
+                                      "-include", "-Xclang", CoreCMakePCH, "-c",
+                                      CoreCMakePCHSrc}},
       {"file", CoreCMakePCHSrc},
   });
   DB.push_back(llvm::json::Object{
       {"directory", BuildDir},
-      {"command", "clang++ -std=c++20 -I" + Tmp.path("src") +
-                      " -Winvalid-pch -Xclang -include-pch -Xclang " +
-                      CoreCMakePCHBin + " -Xclang -include -Xclang " +
-                      CoreCMakePCH + " -c " + CoreUnity},
+      {"arguments",
+       llvm::json::Array{"clang++", "-std=c++20", "-I" + Tmp.path("src"),
+                         "-Winvalid-pch", "-Xclang", "-include-pch", "-Xclang",
+                         CoreCMakePCHBin, "-Xclang", "-include", "-Xclang",
+                         CoreCMakePCH, "-c", CoreUnity}},
       {"file", CoreUnity},
   });
   DB.push_back(llvm::json::Object{
       {"directory", BuildDir},
-      {"command", "clang++ -std=c++20 -I" + Tmp.path("src") +
-                      " -Winvalid-pch -Xclang -emit-pch -Xclang -include "
-                      "-Xclang " + AppCMakePCH + " -c " + AppCMakePCHSrc},
+      {"arguments", llvm::json::Array{"clang++", "-std=c++20",
+                                      "-I" + Tmp.path("src"), "-Winvalid-pch",
+                                      "-Xclang", "-emit-pch", "-Xclang",
+                                      "-include", "-Xclang", AppCMakePCH, "-c",
+                                      AppCMakePCHSrc}},
       {"file", AppCMakePCHSrc},
   });
   DB.push_back(llvm::json::Object{
       {"directory", BuildDir},
-      {"command", "clang++ -std=c++20 -I" + Tmp.path("src") +
-                      " -Winvalid-pch -Xclang -include-pch -Xclang " +
-                      AppCMakePCHBin + " -Xclang -include -Xclang " +
-                      AppCMakePCH + " -c " + AppUnity},
+      {"arguments",
+       llvm::json::Array{"clang++", "-std=c++20", "-I" + Tmp.path("src"),
+                         "-Winvalid-pch", "-Xclang", "-include-pch", "-Xclang",
+                         AppCMakePCHBin, "-Xclang", "-include", "-Xclang",
+                         AppCMakePCH, "-c", AppUnity}},
       {"file", AppUnity},
   });
   DB.push_back(llvm::json::Object{
       {"directory", BuildDir},
-      {"command", "clang++ -std=c++20 -I" + Tmp.path("src") +
-                      " -include-pch " + ToolPCHBin + " -c " + ToolCpp},
+      {"arguments", llvm::json::Array{"clang++", "-std=c++20",
+                                      "-I" + Tmp.path("src"), "-include-pch",
+                                      ToolPCHBin, "-c", ToolCpp}},
       {"file", ToolCpp},
   });
-  writeFileText(BuildDir + "/compile_commands.json",
+  writeFileText(Tmp.path("build/compile_commands.json"),
                 llvm::formatv("{0:2}", llvm::json::Value(std::move(DB))).str());
 
   RealThreadsafeFS TFS;
@@ -567,8 +595,10 @@ TEST(UnityPCHTests, ProjectWithActiveIncludePCHFlags) {
   ASSERT_TRUE(ToolCmd.has_value());
   EXPECT_THAT(ToolCmd->CommandLine,
               testing::AllOf(testing::Not(testing::Contains("-include-pch")),
-                             testing::Contains("-include"),
-                             testing::Contains(ToolPCHHdr)));
+                             testing::Contains("-include")));
+  EXPECT_TRUE(llvm::any_of(ToolCmd->CommandLine, [&](llvm::StringRef Arg) {
+    return pathEqual(Arg, ToolPCHHdr);
+  }));
 
   ParsingCallbacks NoopCallbacks;
   PCHManager::Options PCHOpts;
@@ -584,7 +614,7 @@ TEST(UnityPCHTests, ProjectWithActiveIncludePCHFlags) {
   PCHManager::PCHAccess DynAccess;
   for (int Attempt = 0; Attempt < 200; ++Attempt) {
     DynAccess = Mgr.tryFindPCH(AppWorld, *WorldCmd);
-    if (DynAccess && DynAccess.filename() == AppWorld)
+    if (DynAccess && pathEqual(DynAccess.filename(), AppWorld))
       break;
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
   }
@@ -655,15 +685,15 @@ TEST(UnityPCHTests, LowerLayerHeaderEditInvalidationAndSafety) {
 
   llvm::json::Array DB;
   for (const std::string &TU : {UnityCore, UnityApp}) {
-    std::string Cmd =
-        "clang++ -std=c++20 -I" + Tmp.path("src") + " -c " + TU;
+    llvm::json::Array Args{"clang++", "-std=c++20", "-I" + Tmp.path("src"),
+                           "-c", TU};
     DB.push_back(llvm::json::Object{
         {"directory", BuildDir},
-        {"command", Cmd},
+        {"arguments", std::move(Args)},
         {"file", TU},
     });
   }
-  writeFileText(BuildDir + "/compile_commands.json",
+  writeFileText(Tmp.path("build/compile_commands.json"),
                 llvm::formatv("{0:2}", llvm::json::Value(std::move(DB))).str());
 
   RealThreadsafeFS TFS;
@@ -791,10 +821,11 @@ TEST(UnityPCHTests, ConfigLoadingValidationAndOutOfSourceBuild) {
   llvm::json::Array DB;
   DB.push_back(llvm::json::Object{
       {"directory", BuildDir},
-      {"command", "clang++ -std=c++20 -I" + Tmp.path("src") + " -c " + UnityCore},
+      {"arguments", llvm::json::Array{"clang++", "-std=c++20",
+                                      "-I" + Tmp.path("src"), "-c", UnityCore}},
       {"file", UnityCore},
   });
-  writeFileText(BuildDir + "/compile_commands.json",
+  writeFileText(Tmp.path("build/compile_commands.json"),
                 llvm::formatv("{0:2}", llvm::json::Value(std::move(DB))).str());
 
   std::string MissingUmbrella = Tmp.path("src/missing/stdafx.hpp");
@@ -829,7 +860,7 @@ TEST(UnityPCHTests, ConfigLoadingValidationAndOutOfSourceBuild) {
   auto SharedSpec = UnityCDB.getPCHSpec(SharedHdr);
   ASSERT_TRUE(SharedSpec.has_value());
   EXPECT_TRUE(SharedSpec->IsDynamic);
-  EXPECT_EQ(SharedSpec->UmbrellaHeader, CoreStdafx);
+  EXPECT_TRUE(pathEqual(SharedSpec->UmbrellaHeader, CoreStdafx));
 
   std::string Logs;
   {
@@ -844,6 +875,426 @@ TEST(UnityPCHTests, ConfigLoadingValidationAndOutOfSourceBuild) {
   EXPECT_THAT(Logs, testing::HasSubstr("invalid regex in 'skip-deps[0]'"));
   EXPECT_THAT(Logs, testing::HasSubstr("did not match any discovered unity umbrella header"));
   EXPECT_THAT(Logs, testing::HasSubstr("Config filter summary: 1/1 C++ TU(s) passed filters"));
+}
+
+TEST(UnityPCHTests, WorkDoneProgressMonotonicAndSafe) {
+  TempDir Tmp("progress-monotonic-test");
+  std::string BuildDir = Tmp.path("build");
+  std::string CoreStdafx = Tmp.path("src/core/stdafx.hpp");
+  std::string CoreImpl = Tmp.path("src/core/impl.cpp");
+  std::string AppStdafx = Tmp.path("src/app/stdafx.hpp");
+  std::string AppWorld = Tmp.path("src/app/world.hpp");
+  std::string AppImpl = Tmp.path("src/app/impl.cpp");
+  std::string UnityCore = Tmp.path("src/unity_core.cpp");
+  std::string UnityApp = Tmp.path("src/unity_app.cpp");
+
+  writeFileText(CoreStdafx, "#pragma once\nstruct C { int v = 1; };\n");
+  writeFileText(CoreImpl, "int fc() { return C{}.v; }\n");
+  writeFileText(AppWorld, "#pragma once\nstruct W { C c; };\n");
+  writeFileText(
+      AppStdafx,
+      "#pragma once\n#include \"core/stdafx.hpp\"\n#include \"app/world.hpp\"\n");
+  writeFileText(AppImpl, "int fa() { return W{}.c.v; }\n");
+  writeFileText(UnityCore,
+                "#include \"core/stdafx.hpp\"\n#include \"core/impl.cpp\"\n");
+  writeFileText(UnityApp,
+                "#include \"app/stdafx.hpp\"\n#include \"app/impl.cpp\"\n");
+
+  llvm::json::Array DB;
+  for (const std::string &TU : {UnityCore, UnityApp}) {
+    DB.push_back(llvm::json::Object{
+        {"directory", BuildDir},
+        {"arguments", llvm::json::Array{"clang++", "-std=c++20",
+                                        "-I" + Tmp.path("src"), "-c", TU}},
+        {"file", TU},
+    });
+  }
+  writeFileText(Tmp.path("build/compile_commands.json"),
+                llvm::formatv("{0:2}", llvm::json::Value(std::move(DB))).str());
+
+  RealThreadsafeFS TFS;
+  DirectoryBasedGlobalCompilationDatabase::Options CDBOpts(TFS);
+  CDBOpts.CompileCommandsDir = BuildDir;
+  CDBOpts.ClangdCacheDir = "clangd_test";
+  auto BaseCDB =
+      std::make_unique<DirectoryBasedGlobalCompilationDatabase>(CDBOpts);
+  UnityProjectCDB UnityCDB(std::move(BaseCDB), TFS);
+  OverlayCDB MangledCDB(&UnityCDB, {}, CommandMangler::forTests());
+
+  std::mutex ProgressMu;
+  std::vector<PCHManager::Stats> Events;
+  ParsingCallbacks NoopCallbacks;
+  PCHManager::Options PCHOpts;
+  PCHOpts.StorePCHInMemory = true;
+  PCHOpts.WaitForInit = true;
+  PCHOpts.WorkspaceRoot = Tmp.root();
+  PCHOpts.ClangdCacheDir = "clangd_test";
+  PCHOpts.MaxConcurrency = 2;
+  PCHOpts.OnProgress = [&](PCHManager::Stats S) {
+    std::lock_guard<std::mutex> G(ProgressMu);
+    Events.push_back(S);
+  };
+
+  PCHManager Mgr(MangledCDB, TFS, NoopCallbacks, PCHOpts);
+  ASSERT_TRUE(Mgr.blockUntilIdle(timeoutSeconds(30)));
+  auto FS = TFS.view(std::nullopt);
+  ASSERT_TRUE(Mgr.tryAddDynamicPCH(AppWorld, FS));
+  ASSERT_TRUE(Mgr.blockUntilIdle(timeoutSeconds(30)));
+
+  std::lock_guard<std::mutex> G(ProgressMu);
+  ASSERT_FALSE(Events.empty());
+  for (const auto &E : Events) {
+    EXPECT_GT(E.Total, 0u);
+    EXPECT_LE(E.Completed, E.Total);
+  }
+  EXPECT_EQ(Events.back().Completed, Events.back().Total);
+}
+
+TEST(UnityPCHTests, CompileCommandsFlagUpdatePropagatesToUnityCppAndOpenFiles) {
+  TempDir Tmp("cdb-flag-prop-test");
+  std::string BuildDir = Tmp.path("build");
+  std::string AppStdafx = Tmp.path("src/app/stdafx.hpp");
+  std::string AppImpl = Tmp.path("src/app/impl.cpp");
+  std::string UnityApp = Tmp.path("src/unity_app.cpp");
+  std::string Standalone = Tmp.path("src/standalone.cpp");
+  std::string CdbPath = Tmp.path("build/compile_commands.json");
+
+  writeFileText(AppStdafx, "#pragma once\ninline int base_fn() { return 1; }\n");
+  std::string AppImplCode = "int use_macro() { return NEW_FEATURE_VALUE; }\n";
+  std::string StandaloneCode =
+      "int use_standalone_macro() { return NEW_FEATURE_VALUE; }\n";
+  writeFileText(AppImpl, AppImplCode);
+  writeFileText(Standalone, StandaloneCode);
+  writeFileText(UnityApp,
+                "#include \"app/stdafx.hpp\"\n#include \"app/impl.cpp\"\n");
+
+  auto WriteCDB = [&](std::optional<std::string> ExtraDefine) {
+    llvm::json::Array DB;
+    for (const std::string &TU : {UnityApp, Standalone}) {
+      llvm::json::Array Args{"clang++", "-std=c++20", "-I" + Tmp.path("src")};
+      if (ExtraDefine)
+        Args.push_back(*ExtraDefine);
+      Args.push_back("-c");
+      Args.push_back(TU);
+      DB.push_back(llvm::json::Object{
+          {"directory", BuildDir},
+          {"arguments", std::move(Args)},
+          {"file", TU},
+      });
+    }
+    writeFileText(CdbPath,
+                  llvm::formatv("{0:2}", llvm::json::Value(std::move(DB))).str());
+  };
+  WriteCDB(std::nullopt);
+
+  RealThreadsafeFS TFS;
+  DirectoryBasedGlobalCompilationDatabase::Options CDBOpts(TFS);
+  CDBOpts.CompileCommandsDir = BuildDir;
+  CDBOpts.ClangdCacheDir = "clangd_test";
+  auto BaseCDB =
+      std::make_unique<DirectoryBasedGlobalCompilationDatabase>(CDBOpts);
+  UnityProjectCDB UnityCDB(std::move(BaseCDB), TFS);
+  OverlayCDB MangledCDB(&UnityCDB, {}, CommandMangler::forTests());
+
+  struct DiagCapture : public ClangdServer::Callbacks {
+    std::mutex Mu;
+    llvm::StringMap<std::vector<Diag>> DiagsByFile;
+    void onDiagnosticsReady(PathRef File, llvm::StringRef,
+                            llvm::ArrayRef<Diag> Diagnostics) override {
+      std::lock_guard<std::mutex> G(Mu);
+      DiagsByFile[normalizeTestPath(File)].assign(Diagnostics.begin(),
+                                                  Diagnostics.end());
+    }
+  } Capture;
+
+  ClangdServer::Options SOpts = ClangdServer::optsForTest();
+  SOpts.EnablePCH = true;
+  SOpts.StorePCHInMemory = true;
+  SOpts.PCHAlwaysWait = true;
+  SOpts.WorkspaceRoot = Tmp.root();
+  SOpts.ClangdCacheDir = "clangd_test";
+  SOpts.PCHMaxConcurrency = 2;
+
+  ClangdServer Server(MangledCDB, TFS, SOpts, &Capture);
+  Server.addDocument(AppImpl, AppImplCode, "1", WantDiagnostics::Yes);
+  Server.addDocument(Standalone, StandaloneCode, "1", WantDiagnostics::Yes);
+  ASSERT_TRUE(Server.blockUntilIdleForTest(30));
+
+  {
+    std::lock_guard<std::mutex> G(Capture.Mu);
+    auto HasError = [&](PathRef F) {
+      auto It = Capture.DiagsByFile.find(normalizeTestPath(F));
+      if (It == Capture.DiagsByFile.end())
+        return false;
+      return llvm::any_of(It->second, [](const Diag &D) {
+        return D.Severity == DiagnosticsEngine::Error;
+      });
+    };
+    EXPECT_TRUE(HasError(AppImpl));
+    EXPECT_TRUE(HasError(Standalone));
+  }
+
+  // Update compile_commands.json with -DNEW_FEATURE_VALUE=42 and notify without
+  // sending a dummy didChange/addDocument on the open files.
+  WriteCDB("-DNEW_FEATURE_VALUE=42");
+  Server.onCDBFileChanged(CdbPath);
+  ASSERT_TRUE(Server.blockUntilIdleForTest(30));
+
+  {
+    std::lock_guard<std::mutex> G(Capture.Mu);
+    for (const auto &F : {AppImpl, Standalone}) {
+      auto It = Capture.DiagsByFile.find(normalizeTestPath(F));
+      ASSERT_NE(It, Capture.DiagsByFile.end()) << "Missing diags for " << F;
+      for (const auto &D : It->second) {
+        EXPECT_NE(D.Severity, DiagnosticsEngine::Error)
+            << F << ": " << D.Message;
+      }
+    }
+  }
+}
+
+TEST(UnityPCHTests, ClangCLHeaderPCHWithSlashTPAndFailureLogging) {
+  struct CapturingLogger : public Logger {
+    std::mutex Mu;
+    std::string Output;
+    void log(Level L, const char *,
+             const llvm::formatv_object_base &Message) override {
+      std::lock_guard<std::mutex> G(Mu);
+      Output += indicator(L);
+      Output += ": ";
+      Output += Message.str();
+      Output += '\n';
+    }
+  } CapLogger;
+  LoggingSession LogGuard(CapLogger);
+
+  TempDir Tmp("clang-cl-tp-pch-test");
+  std::string BuildDir = Tmp.path("build");
+  std::string AppStdafx = Tmp.path("src/some_lib/stdafx.h");
+  std::string PreHdr = Tmp.path("src/some_lib/pre.h");
+  std::string SomeHdr = Tmp.path("src/some_lib/some_header.h");
+  std::string BrokenHdr = Tmp.path("src/some_lib/broken_header.h");
+  std::string AppImpl = Tmp.path("src/some_lib/some_impl.cpp");
+  std::string UnityApp = Tmp.path("src/unity_app.cpp");
+
+  writeFileText(PreHdr, "#pragma once\nnamespace lib { struct Pre { int x = 7; }; }\n");
+  writeFileText(SomeHdr,
+                "#pragma once\nnamespace lib { struct HeaderData { Pre p; }; }\n");
+  writeFileText(
+      BrokenHdr,
+      "#pragma once\n#include <definitely_missing_nonexistent_sdk_header_xyz.h>\n"
+      "namespace lib { struct AfterMissing { int z = 1; }; }\n");
+  writeFileText(AppStdafx,
+                "#pragma once\n#include \"some_lib/pre.h\"\n"
+                "#include \"some_lib/some_header.h\"\n");
+  writeFileText(AppImpl, "int call_lib() { lib::HeaderData d; return d.p.x; }\n");
+  writeFileText(UnityApp,
+                "#include \"some_lib/stdafx.h\"\n"
+                "#include \"some_lib/some_impl.cpp\"\n");
+
+  llvm::json::Array DB;
+  DB.push_back(llvm::json::Object{
+      {"directory", BuildDir},
+      {"arguments", llvm::json::Array{"clang-cl.exe", "--driver-mode=cl",
+                                      "--target=x86_64-pc-windows-msvc",
+                                      "-I" + Tmp.path("src"), "/TP",
+                                      "/std:c++latest", "-fms-compatibility",
+                                      "/c", "--", UnityApp}},
+      {"file", UnityApp},
+  });
+  writeFileText(Tmp.path("build/compile_commands.json"),
+                llvm::formatv("{0:2}", llvm::json::Value(std::move(DB))).str());
+
+  RealThreadsafeFS TFS;
+  DirectoryBasedGlobalCompilationDatabase::Options CDBOpts(TFS);
+  CDBOpts.CompileCommandsDir = BuildDir;
+  CDBOpts.ClangdCacheDir = "clangd_test";
+  auto BaseCDB =
+      std::make_unique<DirectoryBasedGlobalCompilationDatabase>(CDBOpts);
+  UnityProjectCDB UnityCDB(std::move(BaseCDB), TFS);
+  OverlayCDB MangledCDB(&UnityCDB, {}, CommandMangler::forTests());
+
+  auto SomeSpec = MangledCDB.getPCHSpec(SomeHdr);
+  ASSERT_TRUE(SomeSpec.has_value());
+  EXPECT_TRUE(SomeSpec->IsDynamic);
+  EXPECT_TRUE(
+      llvm::StringRef(SomeSpec->BuildCommand.Filename).ends_with(".__clangd_ghost__.hpp"));
+  auto SomeCmd = MangledCDB.getCompileCommand(SomeHdr);
+  ASSERT_TRUE(SomeCmd.has_value());
+  EXPECT_THAT(SomeCmd->CommandLine, testing::Contains("/TP"));
+
+  ParsingCallbacks NoopCallbacks;
+  PCHManager::Options PCHOpts;
+  PCHOpts.StorePCHInMemory = true;
+  PCHOpts.WaitForInit = true;
+  PCHOpts.WorkspaceRoot = Tmp.root();
+  PCHOpts.ClangdCacheDir = "clangd_test";
+  PCHOpts.MaxConcurrency = 2;
+  PCHManager Mgr(MangledCDB, TFS, NoopCallbacks, PCHOpts);
+
+  auto FS = TFS.view(std::nullopt);
+  ASSERT_TRUE(Mgr.tryAddDynamicPCH(SomeHdr, FS));
+  ASSERT_TRUE(Mgr.blockUntilIdle(timeoutSeconds(30)));
+  auto DynAccess = Mgr.tryFindPCH(SomeHdr, *SomeCmd);
+  ASSERT_TRUE(bool(DynAccess));
+
+  // Verify some_header.h parses cleanly in C++20/latest mode with the dynamic PCH.
+  ParseInputs Inputs;
+  Inputs.TFS = &TFS;
+  Inputs.CompileCommand = *SomeCmd;
+  Inputs.Contents =
+      "#pragma once\nnamespace lib { struct HeaderData { Pre p; }; }\n";
+  IgnoreDiagnostics IgnoreDiags;
+  auto CI = buildCompilerInvocation(Inputs, IgnoreDiags);
+  ASSERT_TRUE(CI != nullptr);
+  auto AST =
+      ParsedAST::build(SomeHdr, Inputs, std::move(CI), {}, nullptr, &DynAccess);
+  ASSERT_TRUE(AST.has_value());
+  for (const auto &D : AST->getDiagnostics())
+    EXPECT_NE(D.Severity, DiagnosticsEngine::Error) << D.Message;
+
+  // Trigger rapid save/checkChangedFile + concurrent addDocument cycle on
+  // a header with fatal missing #include in stdafx to ensure no deadlock and
+  // verbose failure/recovery logging.
+  writeFileText(AppStdafx,
+                "#pragma once\n#include \"some_lib/pre.h\"\n"
+                "#include \"some_lib/broken_header.h\"\n"
+                "#include \"some_lib/some_header.h\"\n");
+  UnityCDB.notifyFileChanged(AppStdafx);
+  EXPECT_TRUE(Mgr.checkChangedFile(AppStdafx, FS, /*Force=*/true,
+                                   /*Immediate=*/true));
+  ASSERT_TRUE(Mgr.blockUntilIdle(timeoutSeconds(30)));
+
+  std::string Logs;
+  {
+    std::lock_guard<std::mutex> G(CapLogger.Mu);
+    Logs = CapLogger.Output;
+  }
+  EXPECT_THAT(Logs, testing::HasSubstr("definitely_missing_nonexistent_sdk_header_xyz.h"));
+}
+
+TEST(UnityPCHTests, GoToDefinitionBreadcrumbsAndUnityBoost) {
+  struct CapturingLogger : public Logger {
+    std::mutex Mu;
+    std::string Output;
+    void log(Level L, const char *,
+             const llvm::formatv_object_base &Message) override {
+      std::lock_guard<std::mutex> G(Mu);
+      Output += indicator(L);
+      Output += ": ";
+      Output += Message.str();
+      Output += '\n';
+    }
+  } CapLogger;
+  LoggingSession LogGuard(CapLogger);
+
+  TempDir Tmp("gotodef-unity-test");
+  std::string BuildDir = Tmp.path("build");
+  std::string AppStdafx = Tmp.path("src/app/stdafx.hpp");
+  std::string FooHdr = Tmp.path("src/app/foo.hpp");
+  std::string FooCpp = Tmp.path("src/app/foo.cpp");
+  std::string UnityFoo = Tmp.path("src/unity_foo.cpp");
+
+  std::string FooHdrCode =
+      "#pragma once\nstruct Foo {\n  int compute(int x) const;\n};\n";
+  writeFileText(FooHdr, FooHdrCode);
+  writeFileText(FooCpp,
+                "int Foo::compute(int x) const { return x + 10; }\n");
+  writeFileText(AppStdafx, "#pragma once\n#include \"app/foo.hpp\"\n");
+  writeFileText(UnityFoo,
+                "#include \"app/stdafx.hpp\"\n#include \"app/foo.cpp\"\n");
+
+  llvm::json::Array DB;
+  DB.push_back(llvm::json::Object{
+      {"directory", BuildDir},
+      {"arguments", llvm::json::Array{"clang++", "-std=c++20",
+                                      "-I" + Tmp.path("src"), "-c", UnityFoo}},
+      {"file", UnityFoo},
+  });
+  writeFileText(Tmp.path("build/compile_commands.json"),
+                llvm::formatv("{0:2}", llvm::json::Value(std::move(DB))).str());
+
+  RealThreadsafeFS TFS;
+  DirectoryBasedGlobalCompilationDatabase::Options CDBOpts(TFS);
+  CDBOpts.CompileCommandsDir = BuildDir;
+  CDBOpts.ClangdCacheDir = "clangd_test";
+  auto BaseCDB =
+      std::make_unique<DirectoryBasedGlobalCompilationDatabase>(CDBOpts);
+  UnityProjectCDB UnityCDB(std::move(BaseCDB), TFS);
+  OverlayCDB MangledCDB(&UnityCDB, {}, CommandMangler::forTests());
+
+  // 1) Verify unity TU boost lookup maps foo.hpp -> unity_foo.cpp.
+  auto BoostTU = MangledCDB.getContainingTUForHeader(FooHdr);
+  ASSERT_TRUE(BoostTU.has_value());
+  EXPECT_TRUE(pathEqual(*BoostTU, UnityFoo));
+
+  // 2) Verify [GoToDef] breadcrumb when Index misses/lacks definition.
+  {
+    auto Cmd = MangledCDB.getCompileCommand(FooHdr);
+    ASSERT_TRUE(Cmd.has_value());
+    ParseInputs Inputs;
+    Inputs.TFS = &TFS;
+    Inputs.CompileCommand = *Cmd;
+    Inputs.Contents = FooHdrCode;
+    IgnoreDiagnostics IgnoreDiags;
+    auto CI = buildCompilerInvocation(Inputs, IgnoreDiags);
+    ASSERT_TRUE(CI != nullptr);
+    auto AST = ParsedAST::build(FooHdr, Inputs, std::move(CI), {}, nullptr);
+    ASSERT_TRUE(AST.has_value());
+    Position DeclPos{2, 6}; // 'compute' on line 3
+    auto Res = locateSymbolAt(*AST, DeclPos, /*Index=*/nullptr);
+    ASSERT_FALSE(Res.empty());
+    EXPECT_FALSE(Res[0].Definition.has_value());
+  }
+  {
+    std::lock_guard<std::mutex> G(CapLogger.Mu);
+    EXPECT_THAT(CapLogger.Output, testing::HasSubstr("[GoToDef]"));
+    EXPECT_THAT(CapLogger.Output, testing::HasSubstr("Index is null"));
+  }
+
+  // 3) With BackgroundIndex + PCHManager, opening ONLY foo.hpp (never foo.cpp)
+  //    must navigate Go-To-Definition to foo.cpp once indexing completes.
+  //    (Use a fresh CDB so BackgroundIndex receives the initial CDB broadcast.)
+  auto BaseCDB2 =
+      std::make_unique<DirectoryBasedGlobalCompilationDatabase>(CDBOpts);
+  UnityProjectCDB UnityCDB2(std::move(BaseCDB2), TFS);
+  OverlayCDB MangledCDB2(&UnityCDB2, {}, CommandMangler::forTests());
+
+  ClangdServer::Options SOpts = ClangdServer::optsForTest();
+  SOpts.BackgroundIndex = true;
+  SOpts.EnablePCH = true;
+  SOpts.StorePCHInMemory = true;
+  SOpts.PCHAlwaysWait = true;
+  SOpts.WorkspaceRoot = Tmp.root();
+  SOpts.ClangdCacheDir = "clangd_test";
+  SOpts.PCHMaxConcurrency = 2;
+
+  ClangdServer Server(MangledCDB2, TFS, SOpts);
+  Server.addDocument(FooHdr, FooHdrCode, "1", WantDiagnostics::Yes);
+  ASSERT_TRUE(Server.blockUntilIdleForTest(30));
+
+  std::optional<llvm::Expected<std::vector<LocatedSymbol>>> LocRes;
+  std::mutex ReqMu;
+  std::condition_variable ReqCV;
+  bool Done = false;
+  Server.locateSymbolAt(FooHdr, Position{2, 6},
+                        [&](llvm::Expected<std::vector<LocatedSymbol>> R) {
+                          std::lock_guard<std::mutex> G(ReqMu);
+                          LocRes.emplace(std::move(R));
+                          Done = true;
+                          ReqCV.notify_all();
+                        });
+  {
+    std::unique_lock<std::mutex> L(ReqMu);
+    ASSERT_TRUE(ReqCV.wait_for(L, std::chrono::seconds(15),
+                               [&] { return Done; }));
+  }
+  ASSERT_TRUE(LocRes.has_value());
+  ASSERT_TRUE(bool(*LocRes)) << llvm::toString(LocRes->takeError());
+  ASSERT_FALSE((*LocRes)->empty());
+  ASSERT_TRUE((**LocRes)[0].Definition.has_value());
+  EXPECT_TRUE(
+      pathEqual((**LocRes)[0].Definition->uri.file(), FooCpp));
 }
 
 } // namespace

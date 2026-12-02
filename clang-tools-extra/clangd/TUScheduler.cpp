@@ -1064,10 +1064,14 @@ void ASTWorker::reparseAfterPCH() {
     else
       Inputs.CompileCommand = CDB.getFallbackCommand(FileName);
 
+    bool CmdChanged = false;
     {
       std::lock_guard<std::mutex> Lock(Mutex);
+      CmdChanged = (FileInputs.CompileCommand != Inputs.CompileCommand);
       FileInputs.CompileCommand = Inputs.CompileCommand;
     }
+    if (CmdChanged)
+      Inputs.ForceRebuild = true;
 
     IdleASTs.take(this);
     RanASTCallback = false;
@@ -1094,9 +1098,9 @@ void ASTWorker::reparseAfterPCH() {
       return;
     }
 
-    PreamblePeer.update(std::move(Invocation), Inputs,
-                        std::move(CompilerInvocationDiags),
-                        WantDiagnostics::Auto);
+    PreamblePeer.update(
+        std::move(Invocation), Inputs, std::move(CompilerInvocationDiags),
+        CmdChanged ? WantDiagnostics::Yes : WantDiagnostics::Auto);
   };
 
   if (RunSync) {

@@ -782,6 +782,7 @@ void ClangdLSPServer::onDocumentDidSave(
   PathRef File = Params.textDocument.uri.file();
   if (UnityCDB)
     UnityCDB->notifyFileChanged(File);
+  Server->onCDBFileChanged(File);
   if (Server->checkChangedFile(File))
     return;
   Server->reparseOpenFilesIfNeeded([](llvm::StringRef) { return true; });
@@ -1893,19 +1894,21 @@ void ClangdLSPServer::onBackgroundIndexProgress(
       BackgroundIndexProgressState = BackgroundIndexProgress::Live;
     }
 
-    if (Stats.Completed < Stats.Enqueued) {
-      assert(Stats.Enqueued > Stats.LastIdle);
+    if (Stats.Completed < Stats.Enqueued && Stats.Enqueued > Stats.LastIdle) {
+      unsigned CompletedSinceIdle =
+          Stats.Completed > Stats.LastIdle ? Stats.Completed - Stats.LastIdle : 0;
+      unsigned TotalSinceIdle = Stats.Enqueued - Stats.LastIdle;
       WorkDoneProgressReport Report;
-      Report.percentage = 100 * (Stats.Completed - Stats.LastIdle) /
-                          (Stats.Enqueued - Stats.LastIdle);
+      Report.percentage = 100 * CompletedSinceIdle / TotalSinceIdle;
       const char *Prefix =
           Stats.StatType == BackgroundQueue::Stats::Type::PCH ? "PCH " : "";
-      Report.message = llvm::formatv("{2}{0}/{1}",
-                                     Stats.Completed - Stats.LastIdle,
-                                     Stats.Enqueued - Stats.LastIdle, Prefix);
+      Report.message = llvm::formatv("{2}{0}/{1}", CompletedSinceIdle,
+                                     TotalSinceIdle, Prefix);
       ReportWorkDoneProgress({ProgressToken, std::move(Report)});
     } else {
-      assert(Stats.Completed == Stats.Enqueued);
+      if (Stats.Completed > Stats.Enqueued)
+        vlog("Progress completed ({0}) exceeded enqueued ({1})", Stats.Completed,
+             Stats.Enqueued);
       EndWorkDoneProgress({ProgressToken, WorkDoneProgressEnd()});
       BackgroundIndexProgressState = BackgroundIndexProgress::Empty;
     }
@@ -1919,6 +1922,8 @@ void ClangdLSPServer::onBackgroundIndexProgress(
     PendingBackgroundIndexProgress = Stats;
     return;
   case BackgroundIndexProgress::Empty: {
+    if (Stats.Enqueued <= Stats.LastIdle)
+      return;
     if (BackgroundIndexSkipCreate) {
       NotifyProgress(Stats);
       break;

@@ -88,6 +88,17 @@ public:
     return std::nullopt;
   }
 
+  /// For unity builds, returns the unity translation unit path that #includes
+  /// the implementation file corresponding to \p Header, if any.
+  virtual std::optional<std::string>
+  getContainingTUForHeader(PathRef Header) const {
+    return std::nullopt;
+  }
+
+  /// Triggers immediate revalidation if \p File is a compilation database file
+  /// (e.g., compile_commands.json or compile_flags.txt).
+  virtual void revalidateChangedCDBFile(PathRef File) const {}
+
   using PCHAnnounce = Event<std::vector<PCHSpec>>;
   PCHAnnounce::Subscription watch(PCHAnnounce::Listener L) const {
     return OnPCHAnnounce.observe(std::move(L));
@@ -123,6 +134,9 @@ public:
   bool blockUntilIdle(Deadline D) const override;
 
   std::optional<PCHSpec> getPCHSpec(PathRef File) const override;
+  std::optional<std::string>
+  getContainingTUForHeader(PathRef Header) const override;
+  void revalidateChangedCDBFile(PathRef File) const override;
   void replayPCHAnnounce() const override;
 
 private:
@@ -179,6 +193,8 @@ public:
   getProjectModules(PathRef File) const override;
 
   bool blockUntilIdle(Deadline Timeout) const override;
+
+  void revalidateChangedCDBFile(PathRef File) const override;
 
 private:
   Options Opts;

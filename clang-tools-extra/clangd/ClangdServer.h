@@ -443,6 +443,7 @@ public:
   }
 
   bool checkChangedFile(PathRef File);
+  void onCDBFileChanged(PathRef File);
   std::optional<ParsedAST> buildAST(PathRef File, StringRef Contents);
 
   /// Called when an event occurs for a watched file in the workspace.
@@ -563,6 +564,7 @@ private:
   std::unique_ptr<PCHManager> PrecompiledHeaderMgr;
   PCHManager::PCHBuiltEvent::Subscription PCHWasBuild;
   std::optional<TUScheduler> WorkScheduler;
+  GlobalCompilationDatabase::CommandChanged::Subscription CDBChanged;
   // Invalidation policy used for actions that we assume are "transient".
   TUScheduler::ASTActionInvalidation Transient;
 

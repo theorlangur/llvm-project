@@ -328,6 +328,34 @@ ClangdServer::ClangdServer(const GlobalCompilationDatabase &CDB,
       CDB, TUScheduler::Options(Opts),
       std::make_unique<ForwardingCallbacks>(*OwnedCallbacks),
       PrecompiledHeaderMgr.get());
+  CDBChanged = CDB.watch([this](const std::vector<std::string> &ChangedFiles) {
+    if (!WorkScheduler || ChangedFiles.empty())
+      return;
+    llvm::StringSet<> ChangedSet;
+    for (const std::string &F : ChangedFiles) {
+      llvm::SmallString<256> Buf(F);
+      llvm::sys::path::native(Buf);
+      llvm::sys::path::remove_dots(Buf, /*remove_dot_dot=*/true);
+      ChangedSet.insert(normalizePathDriveLetter(Buf, false));
+      ChangedSet.insert(normalizePathDriveLetter(Buf, true));
+    }
+    WorkScheduler->reparseAfterPCH(
+        [this, &ChangedSet](PathRef OpenFile,
+                            const tooling::CompileCommand &CurCmd) {
+          llvm::SmallString<256> Buf(OpenFile);
+          llvm::sys::path::native(Buf);
+          llvm::sys::path::remove_dots(Buf, /*remove_dot_dot=*/true);
+          std::string Norm = normalizePathDriveLetter(Buf, false);
+          if (!ChangedSet.contains(Norm) &&
+              !ChangedSet.contains(normalizePathDriveLetter(Buf, true)))
+            return false;
+          // Skip redundant reparses during initial CDB discovery if the open
+          // worker already picked up the exact same compile command.
+          if (auto FreshCmd = this->CDB.getCompileCommand(OpenFile))
+            return *FreshCmd != CurCmd;
+          return true;
+        });
+  });
   // Adds an index to the stack, at higher priority than existing indexes.
   auto AddIndex = [&](SymbolIndex *Idx) {
     if (this->Index != nullptr) {
@@ -370,7 +398,8 @@ ClangdServer::ClangdServer(const GlobalCompilationDatabase &CDB,
 }
 
 ClangdServer::~ClangdServer() {
-  // Disconnect PCH callbacks before tearing down TUScheduler.
+  // Disconnect callbacks before tearing down TUScheduler.
+  CDBChanged = {};
   PCHWasBuild = {};
   // Destroying TUScheduler first shuts down request threads that might
   // otherwise access members concurrently.
@@ -393,6 +422,10 @@ bool ClangdServer::checkChangedFile(PathRef File) {
   auto FS = UseDirtyHeaders ? DraftMgr.asVFS() : TFS.view(std::nullopt);
   return PrecompiledHeaderMgr->checkChangedFile(
       File, std::move(FS), /*Force=*/false, /*Immediate=*/true);
+}
+
+void ClangdServer::onCDBFileChanged(PathRef File) {
+  CDB.revalidateChangedCDBFile(File);
 }
 
 std::optional<ParsedAST> ClangdServer::buildAST(PathRef File,
@@ -1115,6 +1148,8 @@ void ClangdServer::outgoingCalls(
 }
 
 void ClangdServer::onFileEvent(const DidChangeWatchedFilesParams &Params) {
+  for (const auto &Change : Params.changes)
+    onCDBFileChanged(Change.uri.file());
   if (PrecompiledHeaderMgr) {
     auto FS = TFS.view(std::nullopt);
     for (const auto &Change : Params.changes)

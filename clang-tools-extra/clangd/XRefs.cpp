@@ -363,12 +363,29 @@ void enhanceLocatedSymbolsFromIndex(llvm::MutableArrayRef<LocatedSymbol> Result,
     if (auto ID = Result[I].ID) {
       ResultIndex.try_emplace(ID, I);
       QueryRequest.IDs.insert(ID);
+    } else if (!Result[I].Definition) {
+      log("[GoToDef] '{0}' at '{1}' has no AST definition and null SymbolID "
+          "(cannot query index)",
+          Result[I].Name, MainFilePath);
     }
   }
-  if (!Index || QueryRequest.IDs.empty())
+  if (!Index) {
+    for (const auto &R : Result) {
+      if (!R.Definition && R.ID) {
+        log("[GoToDef] '{0}' (ID={1}) at '{2}' has no AST definition and "
+            "Index is null",
+            R.Name, R.ID.str(), MainFilePath);
+      }
+    }
     return;
+  }
+  if (QueryRequest.IDs.empty())
+    return;
+
+  llvm::DenseSet<SymbolID> FoundInIndex;
   std::string Scratch;
   Index->lookup(QueryRequest, [&](const Symbol &Sym) {
+    FoundInIndex.insert(Sym.ID);
     auto &R = Result[ResultIndex.lookup(Sym.ID)];
 
     if (R.Definition) { // from AST
@@ -385,6 +402,20 @@ void enhanceLocatedSymbolsFromIndex(llvm::MutableArrayRef<LocatedSymbol> Result,
         R.Definition = *Loc;
     } else {
       R.Definition = toLSPLocation(Sym.Definition, MainFilePath);
+      if (!Sym.Definition) {
+        log("[GoToDef] Index hit for '{0}' (ID={1}, origin={2}, decl='{3}') "
+            "has NO definition (implementation TU not indexed yet or failed "
+            "to compile)",
+            R.Name, Sym.ID.str(), static_cast<unsigned>(Sym.Origin),
+            Sym.CanonicalDeclaration.FileURI);
+      } else if (!R.Definition) {
+        elog("[GoToDef] Failed to resolve definition URI '{0}' for '{1}' "
+             "(ID={2}) from '{3}'",
+             Sym.Definition.FileURI, R.Name, Sym.ID.str(), MainFilePath);
+      } else {
+        vlog("[GoToDef] Resolved '{0}' (ID={1}) -> definition '{2}'", R.Name,
+             Sym.ID.str(), Sym.Definition.FileURI);
+      }
 
       // Use merge logic to choose AST or index declaration.
       if (auto Loc = toLSPLocation(
@@ -394,6 +425,14 @@ void enhanceLocatedSymbolsFromIndex(llvm::MutableArrayRef<LocatedSymbol> Result,
         R.PreferredDeclaration = *Loc;
     }
   });
+
+  for (const auto &R : Result) {
+    if (!R.Definition && R.ID && !FoundInIndex.contains(R.ID)) {
+      log("[GoToDef] Index miss for '{0}' (ID={1}, preferredDecl='{2}') "
+          "queried from '{3}' — USR not found in DynamicIdx or BackgroundIdx",
+          R.Name, R.ID.str(), R.PreferredDeclaration.uri.file(), MainFilePath);
+    }
+  }
 }
 
 bool objcMethodIsTouched(const SourceManager &SM, const ObjCMethodDecl *OMD,
@@ -900,6 +939,8 @@ std::vector<LocatedSymbol> locateSymbolAt(ParsedAST &AST, Position Pos,
       return TextualResults;
   }
 
+  log("[GoToDef] No symbol/macro/include target resolved at {0}:{1}:{2}",
+      MainFilePath, Pos.line + 1, Pos.character + 1);
   return {};
 }
 

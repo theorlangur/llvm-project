@@ -178,8 +178,11 @@ BackgroundQueue::Task BackgroundIndex::indexFileTask(std::string Path) {
 }
 
 void BackgroundIndex::boostRelated(llvm::StringRef Path) {
-  if (isHeaderFile(Path))
+  if (isHeaderFile(Path)) {
     Queue.boost(filenameWithoutExtension(Path), IndexBoostedFile);
+    if (auto UnityTU = CDB.getContainingTUForHeader(Path))
+      Queue.boost(filenameWithoutExtension(*UnityTU), IndexBoostedFile);
+  }
 }
 
 /// Given index results from a TU, only update symbols coming from files that
@@ -222,7 +225,7 @@ void BackgroundIndex::update(
 
     // Only store command line hash for main files of the TU, since our
     // current model keeps only one version of a header file.
-    if (Path != MainFile)
+    if (!pathEqual(Path, MainFile))
       IF->Cmd.reset();
 
     // We need to store shards before updating the index, since the latter
@@ -251,7 +254,7 @@ void BackgroundIndex::update(
           Uri, std::make_unique<SymbolSlab>(std::move(*IF->Symbols)),
           std::make_unique<RefSlab>(std::move(*IF->Refs)),
           std::make_unique<RelationSlab>(std::move(*IF->Relations)),
-          Path == MainFile);
+          pathEqual(Path, MainFile));
     }
   }
 }

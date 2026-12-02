@@ -20,6 +20,7 @@
 #include "clang/Serialization/ASTWriter.h"
 #include "clang/Serialization/PCHContainerOperations.h"
 #include "clang/Tooling/CompilationDatabase.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSet.h"
@@ -32,6 +33,7 @@
 #include "llvm/Support/xxhash.h"
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -274,9 +276,9 @@ PCHQueue::Task
 PCHManager::changedFilesTask(std::vector<std::string> ChangedFiles, FSType FS) {
   PCHQueue::Task T([this, Files = std::move(ChangedFiles),
                     FS = std::move(FS)]() mutable {
-    unsigned Invalidated = invalidateAffectedPCH(Files, FS);
-    rebuildInvalidatedPCH(Invalidated, FS);
-    updateAllHeaders();
+    // Empty FS signals CDB/configuration changes; verify command hashes too.
+    invalidateAffectedPCH(Files, FS, /*CheckCommandHashes=*/!FS);
+    rebuildInvalidatedPCH(std::move(FS));
   });
   T.ThreadPri = llvm::ThreadPriority::Default;
   return T;
@@ -367,24 +369,16 @@ bool PCHManager::checkChangedFile(PathRef File, FSType FS, bool Force,
         return S == NormFile;
       });
     }
-    unsigned Invalidated = invalidateAffectedPCH({Entry}, FS);
-    if (Invalidated > 0) {
-      PCHQueue::Task T([this, Invalidated, FS = std::move(FS)]() mutable {
-        rebuildInvalidatedPCH(Invalidated, FS);
-        updateAllHeaders();
-      });
-      T.ThreadPri = llvm::ThreadPriority::Default;
-      Queue.push(std::move(T));
-      return true;
-    }
-    // Even if Invalidated == 0 (e.g. parent item is currently in State::Rebuild
-    // mid-flight from an earlier trigger), enqueue a follow-up check so the
-    // latest saved/VFS state is verified after the in-flight wave completes.
-    if (Force) {
-      enqueue({std::move(Entry)}, std::move(FS));
-      return true;
-    }
-    return false;
+    // Synchronously drop stale snapshots so concurrent TU parses don't consume
+    // an outdated PCH while the queued invalidation+rebuild wave runs. Never
+    // mutate ItemState outside the single pch-worker Queue, or an in-flight
+    // rebuild wave could deadlock waiting on a parent's Rebuild state.
+    dropSnapshotsForChangedFile(NormFile);
+    std::string ForcedEntry = "*" + NormFile;
+    PCHQueue::Task T = changedFilesTask({std::move(ForcedEntry)}, std::move(FS));
+    T.QueuePri = 10;
+    Queue.push(std::move(T));
+    return true;
   }
 
   {
@@ -451,14 +445,8 @@ PCHManager::announcedPCHTask(std::vector<PCHSpec> AnnouncedPCHs) {
       InitCV.notify_all();
     }
 
-    unsigned Count = 0;
-    {
-      shared_lck ReadLock(PCHLock);
-      Count = static_cast<unsigned>(PCHs.size());
-    }
-    rebuildInvalidatedPCH(Count, FSType());
+    rebuildInvalidatedPCH(FSType());
     log("(PCH) updated after announce");
-    updateAllHeaders();
   });
   T.ThreadPri = llvm::ThreadPriority::Default;
   return T;
@@ -583,6 +571,67 @@ unsigned PCHManager::PCHItem::invalidate() {
   return Res;
 }
 
+void PCHManager::PCHItem::dropSnapshotCascade() {
+  std::vector<shared_pch_item> Children;
+  {
+    shared_lck ReadLock(Lock);
+    setSnapshot(nullptr);
+    Children.reserve(DependOnMe.size());
+    for (const auto &W : DependOnMe) {
+      if (auto D = W.lock())
+        Children.push_back(std::move(D));
+    }
+  }
+  for (auto &Child : Children)
+    Child->dropSnapshotCascade();
+}
+
+bool PCHManager::dropSnapshotsForChangedFile(PathRef NormFile) {
+  bool Hit = false;
+  auto MatchesPath = [&](PathRef Candidate) {
+    std::string NormCand = normalizeKey(Candidate);
+    return NormCand == NormFile || pathEqual(NormCand, NormFile);
+  };
+  {
+    shared_lck SharedPCH(PCHLock);
+    for (const auto &UI : PCHs) {
+      bool Match = MatchesPath(UI->Spec.PCHHeader);
+      if (!Match) {
+        for (const std::string &Inc : UI->Includes) {
+          if (MatchesPath(Inc)) {
+            Match = true;
+            break;
+          }
+        }
+      }
+      if (Match) {
+        UI->dropSnapshotCascade();
+        Hit = true;
+      }
+    }
+  }
+  {
+    shared_lck DynLock(DynamicPCHLock);
+    for (const auto &Entry : DynamicPCHs) {
+      const auto &Item = Entry.second;
+      bool Match = MatchesPath(Item->Spec.PCHHeader);
+      if (!Match) {
+        for (const auto &H : Item->DynamicIncludes) {
+          if (MatchesPath(H.getKey())) {
+            Match = true;
+            break;
+          }
+        }
+      }
+      if (Match) {
+        Item->dropSnapshotCascade();
+        Hit = true;
+      }
+    }
+  }
+  return Hit;
+}
+
 PCHManager::PCHItem::IncFileState::IncFileState(const llvm::vfs::Status &S)
     : Size(S.getSize()),
       ModTime(llvm::sys::toTimePoint(
@@ -673,7 +722,7 @@ void PCHManager::PCHItem::updateIncludeStates(FSType &VFS,
 
 unsigned
 PCHManager::invalidateAffectedPCH(const std::vector<std::string> &ChangedFiles,
-                                  FSType FS) {
+                                  FSType FS, bool CheckCommandHashes) {
   unsigned Invalidated = 0;
   llvm::StringSet<> ChangedSet;
   llvm::StringSet<> ForcedSet;
@@ -685,6 +734,19 @@ PCHManager::invalidateAffectedPCH(const std::vector<std::string> &ChangedFiles,
     if (Forced)
       ForcedSet.insert(Norm);
   }
+
+  auto DidCommandChange = [&](const PCHItem &Item) -> bool {
+    if (!CheckCommandHashes || Item.LastCmdHash == 0)
+      return false;
+    if (!Item.Dynamic) {
+      if (auto Cmd = CDB.getCompileCommand(Item.Spec.PCHHeader))
+        return computeCommandHash(*Cmd) != Item.LastCmdHash;
+    } else {
+      if (auto Spec = CDB.getPCHSpec(Item.Spec.PCHHeader))
+        return computeCommandHash(Spec->BuildCommand) != Item.LastCmdHash;
+    }
+    return false;
+  };
 
   std::string WRoot = WorkspaceRoot.value_or("");
   {
@@ -699,7 +761,8 @@ PCHManager::invalidateAffectedPCH(const std::vector<std::string> &ChangedFiles,
       if (auto PI = CDB.getProjectInfo(Item.Spec.PCHHeader))
         SRoot = PI->SourceRoot;
 
-      if (ChangedSet.contains(normalizeKey(Item.Spec.PCHHeader))) {
+      if (ChangedSet.contains(normalizeKey(Item.Spec.PCHHeader)) ||
+          DidCommandChange(Item)) {
         Invalidated += Item.invalidate();
         continue;
       }
@@ -731,6 +794,11 @@ PCHManager::invalidateAffectedPCH(const std::vector<std::string> &ChangedFiles,
       if (!Item.IdependOn.empty() &&
           Item.IdependOn[0]->ItemState.load(std::memory_order_acquire) ==
               PCHItem::State::Rebuild) {
+        Invalidated += Item.invalidate();
+        continue;
+      }
+
+      if (DidCommandChange(Item)) {
         Invalidated += Item.invalidate();
         continue;
       }
@@ -794,8 +862,16 @@ bool PCHManager::tryAddDynamicPCH(PathRef File, FSType FS) {
 
   if (!Initialized.load(std::memory_order_acquire)) {
     shared_lck Lock(PCHLock);
-    InitCV.wait(Lock,
-                [&] { return Initialized.load(std::memory_order_acquire); });
+    auto Start = std::chrono::steady_clock::now();
+    while (!InitCV.wait_for(Lock, std::chrono::seconds(15), [&] {
+      return Initialized.load(std::memory_order_acquire);
+    })) {
+      auto Waited = std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::steady_clock::now() - Start)
+                        .count();
+      elog("(PCH) tryAddDynamicPCH('{0}') still waiting {1}s for initialization",
+           File, Waited);
+    }
   }
 
   std::string Key = normalizeKey(File);
@@ -841,7 +917,7 @@ bool PCHManager::tryAddDynamicPCH(PathRef File, FSType FS) {
 
   evictDynamicPCHsIfNeeded();
   Queue.push(PCHQueue::Task(
-      [this, FS = std::move(FS)] { rebuildInvalidatedPCH(1, FS); }));
+      [this, FS = std::move(FS)]() mutable { rebuildInvalidatedPCH(std::move(FS)); }));
   return true;
 }
 
@@ -969,8 +1045,11 @@ bool PCHManager::rebuildPCH(shared_pch_item ShItem, FSType FS) {
     if (ThisItemFullLock.owns_lock())
       ThisItemFullLock.unlock();
     Item.CV.notify_all();
-    if (OnProgress)
-      OnProgress(Stats{++Complete, Total});
+    if (OnProgress) {
+      std::lock_guard<std::mutex> PG(ProgressMu);
+      unsigned Done = std::min(++Complete, Total);
+      OnProgress(Stats{Done, Total});
+    }
   });
 
   shared_pch_item Dep;
@@ -981,16 +1060,31 @@ bool PCHManager::rebuildPCH(shared_pch_item ShItem, FSType FS) {
   PCHSnapshotPtr NewSnapshot = std::make_shared<PCHSnapshot>();
   NewSnapshot->Filename = Item.Spec.PCHHeader;
   if (Dep) {
-    shared_lck DepReadLock(Dep->Lock);
+    shared_lck DepReadLock(Dep->Lock, std::defer_lock);
+    auto WaitLockStart = std::chrono::steady_clock::now();
+    while (!DepReadLock.try_lock_for(std::chrono::seconds(15))) {
+      auto Waited = std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::steady_clock::now() - WaitLockStart)
+                        .count();
+      elog("(PCH) '{0}' still waiting {1}s for lock on parent PCH '{2}'",
+           Item.Spec.PCHHeader, Waited, Dep->Spec.PCHHeader);
+    }
     if (Dep->ItemState.load(std::memory_order_acquire) ==
         PCHItem::State::Rebuild) {
       if (DbgLog)
         log("(PCH) {0} waiting for parent PCH {1}", Item.Spec.PCHHeader,
             Dep->Spec.PCHHeader);
-      Dep->CV.wait(DepReadLock, [&] {
+      auto WaitStart = std::chrono::steady_clock::now();
+      while (!Dep->CV.wait_for(DepReadLock, std::chrono::seconds(15), [&] {
         return Dep->ItemState.load(std::memory_order_acquire) !=
                PCHItem::State::Rebuild;
-      });
+      })) {
+        auto Waited = std::chrono::duration_cast<std::chrono::seconds>(
+                          std::chrono::steady_clock::now() - WaitStart)
+                          .count();
+        elog("(PCH) '{0}' still waiting {1}s for parent PCH '{2}' rebuild",
+             Item.Spec.PCHHeader, Waited, Dep->Spec.PCHHeader);
+      }
     }
     if (Dep->ItemState.load(std::memory_order_acquire) !=
         PCHItem::State::Valid) {
@@ -1021,6 +1115,7 @@ bool PCHManager::rebuildPCH(shared_pch_item ShItem, FSType FS) {
       BuildCC = std::move(MangledSpec->BuildCommand);
   }
   uint64_t CmdHash = computeCommandHash(BuildCC);
+  Item.LastCmdHash = CmdHash;
 
   std::string WRoot = WorkspaceRoot.value_or("");
   std::string SRoot;
@@ -1106,11 +1201,21 @@ bool PCHManager::rebuildPCH(shared_pch_item ShItem, FSType FS) {
   std::vector<std::string> CC1Args;
   std::shared_ptr<CompilerInvocation> Invocation =
       buildCompilerInvocation(Inputs, CompilerInvocationDiagConsumer, &CC1Args);
+  std::vector<Diag> DriverDiags = CompilerInvocationDiagConsumer.take();
   if (!Invocation) {
-    elog("(PCH) Could not build CompilerInvocation for {0}",
-         Item.Spec.PCHHeader);
+    elog("(PCH) Could not build CompilerInvocation for {0} ({1}PCH, Version "
+         "{2}, dir='{3}')",
+         Item.Spec.PCHHeader, Item.Dynamic ? "dynamic " : "", Item.Version,
+         BuildCC.Directory);
+    elog("(PCH)   cmd: {0}", printArgv(BuildCC.CommandLine));
+    if (!CC1Args.empty())
+      elog("(PCH)   cc1: {0}", printArgv(CC1Args));
+    for (size_t I = 0; I < std::min<size_t>(DriverDiags.size(), 8); ++I)
+      elog("(PCH)   driver diag: {0}", DriverDiags[I].Message);
     return false;
   }
+
+  Invocation->getDiagnosticOpts().ErrorLimit = 0;
 
   auto &PreprocessorOpts = Invocation->getPreprocessorOpts();
   PreprocessorOpts.PrecompiledPreambleBytes.first = 0;
@@ -1160,12 +1265,29 @@ bool PCHManager::rebuildPCH(shared_pch_item ShItem, FSType FS) {
   FrontendOpts.ProgramAction = frontend::GeneratePCH;
   FrontendOpts.SkipFunctionBodies = true;
 
+  std::vector<std::string> CollectedErrors;
+  unsigned ErrorCount = 0;
   StoreDiags PreambleDiagnostics;
   PreambleDiagnostics.setDiagCallback(
-      [&Item](const clang::Diagnostic &, clangd::Diag &Diag) {
+      [&Item, &CollectedErrors, &ErrorCount](const clang::Diagnostic &,
+                                             clangd::Diag &Diag) {
         if (Diag.Severity >= DiagnosticsEngine::Level::Error) {
-          elog("(PCH) Error building {0}: {1}", Item.Spec.PCHHeader,
-               Diag.Message);
+          ++ErrorCount;
+          if (CollectedErrors.size() < 12) {
+            if (!Diag.File.empty()) {
+              CollectedErrors.push_back(
+                  llvm::formatv("{0}:{1}:{2}: {3}", Diag.File,
+                                Diag.Range.start.line + 1,
+                                Diag.Range.start.character + 1, Diag.Message)
+                      .str());
+            } else {
+              CollectedErrors.push_back(Diag.Message);
+            }
+          }
+          if (DbgLog) {
+            elog("(PCH) Error building {0}: {1}", Item.Spec.PCHHeader,
+                 Diag.Message);
+          }
         }
       });
   llvm::IntrusiveRefCntPtr<DiagnosticsEngine> PreambleDiagsEngine =
@@ -1177,10 +1299,46 @@ bool PCHManager::rebuildPCH(shared_pch_item ShItem, FSType FS) {
   llvm::CrashRecoveryContextCleanupRegistrar<CompilerInstance> CICleanup(
       Clang.get());
 
+  auto LogFailureDetails = [&](StringRef Reason, bool EmittedPCH = false,
+                               size_t RawSize = 0) {
+    elog("(PCH) {0} for {1} ({2}PCH, Version {3}) [umbrella='{4}', "
+         "stopBefore='{5}', parent='{6}', dir='{7}']",
+         Reason, Item.Spec.PCHHeader, Item.Dynamic ? "dynamic " : "",
+         Item.Version, Item.Spec.UmbrellaHeader, Item.Spec.StopBeforeHeader,
+         Item.Spec.ParentPCHHeader, BuildCC.Directory);
+    if (!Clang->getFrontendOpts().Inputs.empty()) {
+      const auto &Inp = Clang->getFrontendOpts().Inputs[0];
+      elog("(PCH)   input: file='{0}', count={1}, lang={2}, fmt={3}, "
+           "isHeader={4}, CompilingPCH={5}",
+           Inp.getFile(), Clang->getFrontendOpts().Inputs.size(),
+           static_cast<int>(Inp.getKind().getLanguage()),
+           static_cast<int>(Inp.getKind().getFormat()),
+           static_cast<int>(Clang->getLangOpts().IsHeaderFile),
+           static_cast<int>(Clang->getLangOpts().CompilingPCH));
+    }
+    elog("(PCH)   diag state: emitted={0}, rawBytes={1}, errors={2}, "
+         "hasError={3}, hasFatalError={4}, hasUncompilable={5}, moduleFatal={6}",
+         EmittedPCH ? 1 : 0, RawSize, ErrorCount,
+         PreambleDiagsEngine->hasErrorOccurred() ? 1 : 0,
+         PreambleDiagsEngine->hasFatalErrorOccurred() ? 1 : 0,
+         PreambleDiagsEngine->hasUncompilableErrorOccurred() ? 1 : 0,
+         Clang->hasPreprocessor() &&
+                 Clang->getPreprocessor().getModuleLoader().HadFatalFailure
+             ? 1
+             : 0);
+    elog("(PCH)   driver cmd: {0}", printArgv(BuildCC.CommandLine));
+    if (!CC1Args.empty())
+      elog("(PCH)   cc1 args: {0}", printArgv(CC1Args));
+    for (size_t I = 0; I < std::min<size_t>(DriverDiags.size(), 6); ++I)
+      elog("(PCH)   driver diag: {0}", DriverDiags[I].Message);
+    for (const std::string &ErrMsg : CollectedErrors)
+      elog("(PCH)   frontend error: {0}", ErrMsg);
+  };
+
   Clang->createVirtualFileSystem(VFS, &PreambleDiagnostics);
   Clang->setDiagnostics(&*PreambleDiagsEngine);
   if (!Clang->createTarget()) {
-    elog("(PCH) Failed to create target for {0}", Item.Spec.PCHHeader);
+    LogFailureDetails("Failed to create target");
     return false;
   }
   if (Clang->getFrontendOpts().Inputs.size() != 1 ||
@@ -1188,7 +1346,7 @@ bool PCHManager::rebuildPCH(shared_pch_item ShItem, FSType FS) {
           InputKind::Source ||
       Clang->getFrontendOpts().Inputs[0].getKind().getLanguage() ==
           Language::LLVM_IR) {
-    elog("(PCH) Bad inputs for {0}", Item.Spec.PCHHeader);
+    LogFailureDetails("Bad inputs");
     return false;
   }
 
@@ -1197,6 +1355,7 @@ bool PCHManager::rebuildPCH(shared_pch_item ShItem, FSType FS) {
       new SourceManager(*PreambleDiagsEngine, Clang->getFileManager()));
 
   Clang->getLangOpts().CompilingPCH = true;
+  Clang->getLangOpts().IsHeaderFile = true;
   Clang->createPreprocessor(TU_Prefix);
 
   SmallVector<char, 0> RawPCHBytes;
@@ -1204,7 +1363,7 @@ bool PCHManager::rebuildPCH(shared_pch_item ShItem, FSType FS) {
                                                    SerializedDeclsCollector);
   SerializedDeclsCollector.BeforeExecute(*Clang);
   if (!Act->BeginSourceFile(*Clang, Clang->getFrontendOpts().Inputs[0])) {
-    elog("(PCH) Failed to begin source file {0}", Item.Spec.PCHHeader);
+    LogFailureDetails("Failed to begin source file");
     return false;
   }
   SerializedDeclsCollector.InitiateIncludeCollection(*Clang);
@@ -1225,19 +1384,24 @@ bool PCHManager::rebuildPCH(shared_pch_item ShItem, FSType FS) {
     Clang->getPreprocessor().addCommentHandler(CommentHandler);
 
   if (llvm::Error Err = Act->Execute()) {
-    elog("(PCH) Failure executing clang for {0}: {1}", Item.Spec.PCHHeader,
-         llvm::toString(std::move(Err)));
+    std::string ErrStr = llvm::toString(std::move(Err));
+    LogFailureDetails("Failure executing clang (" + ErrStr + ")");
     return false;
   }
 
   SerializedDeclsCollector.AfterExecute(*Clang);
   Act->EndSourceFile();
 
-  if (!Act->hasEmittedPreamblePCH() || RawPCHBytes.empty() ||
-      PreambleDiagsEngine->hasFatalErrorOccurred()) {
-    elog("(PCH) Failed to emit PCH for {0} (Version {1})", Item.Spec.PCHHeader,
-         Item.Version);
+  if (!Act->hasEmittedPreamblePCH() || RawPCHBytes.empty()) {
+    LogFailureDetails("Failed to emit PCH", Act->hasEmittedPreamblePCH(),
+                      RawPCHBytes.size());
     return false;
+  }
+  if (PreambleDiagsEngine->hasFatalErrorOccurred()) {
+    elog("(PCH) Emitted {0}PCH of size {1} bytes for {2} (Version {3}) despite "
+         "fatal diagnostic ({4} error(s)); skipping disk cache",
+         Item.Dynamic ? "dynamic " : "", RawPCHBytes.size(),
+         Item.Spec.PCHHeader, Item.Version, ErrorCount);
   }
 
   if (SkipCB && !SkipCB->wasSkipped()) {
@@ -1460,58 +1624,100 @@ bool PCHManager::PCHItem::read(StringRef &Data, PCHItem &I,
   return true;
 }
 
-void PCHManager::rebuildInvalidatedPCH(unsigned TotalCount, FSType FS) {
-  Complete = 0;
-  Total = TotalCount;
-  if (OnProgress)
-    OnProgress(Stats{Complete, Total});
-
+void PCHManager::rebuildInvalidatedPCH(FSType FS) {
   std::vector<shared_pch_item> ToRebuild;
+  llvm::DenseSet<const PCHItem *> Seen;
+  auto AddIfNeedsRebuild = [&](const shared_pch_item &Item) {
+    if (Item &&
+        Item->ItemState.load(std::memory_order_acquire) ==
+            PCHItem::State::Rebuild &&
+        Seen.insert(Item.get()).second) {
+      ToRebuild.push_back(Item);
+    }
+  };
   {
     shared_lck Lock(PCHLock);
-    for (const auto &I : PCHs) {
-      if (I->ItemState.load(std::memory_order_acquire) ==
-          PCHItem::State::Rebuild)
-        ToRebuild.push_back(I);
-    }
+    for (const auto &I : PCHs)
+      AddIfNeedsRebuild(I);
   }
   {
     shared_lck DynLock(DynamicPCHLock);
-    for (const auto &Entry : DynamicPCHs) {
-      if (Entry.second->ItemState.load(std::memory_order_acquire) ==
-          PCHItem::State::Rebuild)
-        ToRebuild.push_back(Entry.second);
-    }
+    for (const auto &Entry : DynamicPCHs)
+      AddIfNeedsRebuild(Entry.second);
+  }
+
+  // Pull in any parent PCHs currently needing rebuild so topological waves
+  // always satisfy parent dependencies without cross-worker waits.
+  for (size_t I = 0; I < ToRebuild.size(); ++I) {
+    for (const auto &Dep : ToRebuild[I]->IdependOn)
+      AddIfNeedsRebuild(Dep);
   }
 
   if (ToRebuild.empty())
     return;
 
+  {
+    std::lock_guard<std::mutex> PG(ProgressMu);
+    Complete = 0;
+    Total = static_cast<unsigned>(ToRebuild.size());
+    if (OnProgress)
+      OnProgress(Stats{0, Total});
+  }
+
   std::mutex BuiltMu;
   std::vector<std::string> BuiltPaths;
 
-  unsigned NumWorkers =
-      std::min<unsigned>(static_cast<unsigned>(ToRebuild.size()),
-                         std::max(1u, MaxConcurrency));
-  std::atomic<size_t> NextIdx{0};
-  std::vector<std::thread> Workers;
-  Workers.reserve(NumWorkers);
-  for (unsigned W = 0; W < NumWorkers; ++W) {
-    Workers.emplace_back([this, &ToRebuild, &NextIdx, FS, &BuiltMu, &BuiltPaths]() {
-      while (true) {
-        size_t Idx = NextIdx.fetch_add(1, std::memory_order_relaxed);
-        if (Idx >= ToRebuild.size())
+  llvm::DenseSet<const PCHItem *> RemainingSet;
+  for (const auto &Item : ToRebuild)
+    RemainingSet.insert(Item.get());
+
+  while (!ToRebuild.empty()) {
+    std::vector<shared_pch_item> Wave;
+    std::vector<shared_pch_item> NextRemaining;
+    for (const auto &Item : ToRebuild) {
+      bool HasPendingParent = false;
+      for (const auto &Dep : Item->IdependOn) {
+        if (RemainingSet.contains(Dep.get())) {
+          HasPendingParent = true;
           break;
-        if (rebuildPCH(ToRebuild[Idx], FS)) {
-          std::lock_guard<std::mutex> G(BuiltMu);
-          BuiltPaths.push_back(ToRebuild[Idx]->Spec.PCHHeader);
         }
       }
-    });
-  }
-  for (auto &T : Workers)
-    T.join();
+      if (!HasPendingParent)
+        Wave.push_back(Item);
+      else
+        NextRemaining.push_back(Item);
+    }
+    if (Wave.empty()) {
+      Wave = std::move(NextRemaining);
+      NextRemaining.clear();
+    }
+    for (const auto &Item : Wave)
+      RemainingSet.erase(Item.get());
+    ToRebuild = std::move(NextRemaining);
 
+    unsigned NumWorkers = std::min<unsigned>(
+        static_cast<unsigned>(Wave.size()), std::max(1u, MaxConcurrency));
+    std::atomic<size_t> NextIdx{0};
+    std::vector<std::thread> Workers;
+    Workers.reserve(NumWorkers);
+    for (unsigned W = 0; W < NumWorkers; ++W) {
+      Workers.emplace_back([this, &Wave, &NextIdx, FS, &BuiltMu, &BuiltPaths]() {
+        while (true) {
+          size_t Idx = NextIdx.fetch_add(1, std::memory_order_relaxed);
+          if (Idx >= Wave.size())
+            break;
+          if (rebuildPCH(Wave[Idx], FS)) {
+            std::lock_guard<std::mutex> G(BuiltMu);
+            BuiltPaths.push_back(Wave[Idx]->Spec.PCHHeader);
+          }
+        }
+      });
+    }
+    for (auto &T : Workers)
+      T.join();
+  }
+
+  updateAllHeaders();
   if (!BuiltPaths.empty())
     OnPCHBuilt.broadcast(PCHEvent{std::move(BuiltPaths)});
 }
@@ -1583,8 +1789,16 @@ PCHManager::findPCH(PathRef File, const tooling::CompileCommand &) const {
 PCHManager::PCHAccess PCHManager::findDynPCH(PathRef PCHFile) const {
   if (!Initialized.load(std::memory_order_acquire)) {
     shared_lck Lock(PCHLock);
-    InitCV.wait(Lock,
-                [&] { return Initialized.load(std::memory_order_acquire); });
+    auto Start = std::chrono::steady_clock::now();
+    while (!InitCV.wait_for(Lock, std::chrono::seconds(15), [&] {
+      return Initialized.load(std::memory_order_acquire);
+    })) {
+      auto Waited = std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::steady_clock::now() - Start)
+                        .count();
+      elog("(PCH) findDynPCH('{0}') still waiting {1}s for initialization",
+           PCHFile, Waited);
+    }
   }
 
   shared_pch_item Res;
@@ -1600,13 +1814,28 @@ PCHManager::PCHAccess PCHManager::findDynPCH(PathRef PCHFile) const {
   Res->LastUsedSeq.store(++DynamicUseSeq, std::memory_order_relaxed);
   PCHSnapshotPtr Snap = Res->getSnapshot();
   if (!Snap) {
-    shared_lck ItemLock(Res->Lock);
+    shared_lck ItemLock(Res->Lock, std::defer_lock);
+    auto LockStart = std::chrono::steady_clock::now();
+    while (!ItemLock.try_lock_for(std::chrono::seconds(15))) {
+      auto Waited = std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::steady_clock::now() - LockStart)
+                        .count();
+      elog("(PCH) findDynPCH('{0}') waiting {1}s for in-flight rebuild lock",
+           PCHFile, Waited);
+    }
     if (Res->ItemState.load(std::memory_order_acquire) ==
         PCHItem::State::Rebuild) {
-      Res->CV.wait(ItemLock, [&] {
+      auto WaitStart = std::chrono::steady_clock::now();
+      while (!Res->CV.wait_for(ItemLock, std::chrono::seconds(15), [&] {
         return Res->ItemState.load(std::memory_order_acquire) !=
                PCHItem::State::Rebuild;
-      });
+      })) {
+        auto Waited = std::chrono::duration_cast<std::chrono::seconds>(
+                          std::chrono::steady_clock::now() - WaitStart)
+                          .count();
+        elog("(PCH) findDynPCH('{0}') still waiting {1}s for State::Rebuild",
+             PCHFile, Waited);
+      }
     }
     if (Res->ItemState.load(std::memory_order_acquire) !=
         PCHItem::State::Valid)
@@ -1622,8 +1851,16 @@ PCHManager::PCHAccess PCHManager::findDynPCH(PathRef PCHFile) const {
 PCHManager::PCHAccess PCHManager::findPCH(PathRef PCHFile) const {
   if (!Initialized.load(std::memory_order_acquire)) {
     shared_lck Lock(PCHLock);
-    InitCV.wait(Lock,
-                [&] { return Initialized.load(std::memory_order_acquire); });
+    auto Start = std::chrono::steady_clock::now();
+    while (!InitCV.wait_for(Lock, std::chrono::seconds(15), [&] {
+      return Initialized.load(std::memory_order_acquire);
+    })) {
+      auto Waited = std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::steady_clock::now() - Start)
+                        .count();
+      elog("(PCH) findPCH('{0}') still waiting {1}s for initialization",
+           PCHFile, Waited);
+    }
   }
 
   shared_pch_item Res;
@@ -1638,13 +1875,28 @@ PCHManager::PCHAccess PCHManager::findPCH(PathRef PCHFile) const {
 
   PCHSnapshotPtr Snap = Res->getSnapshot();
   if (!Snap) {
-    shared_lck ItemLock(Res->Lock);
+    shared_lck ItemLock(Res->Lock, std::defer_lock);
+    auto LockStart = std::chrono::steady_clock::now();
+    while (!ItemLock.try_lock_for(std::chrono::seconds(15))) {
+      auto Waited = std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::steady_clock::now() - LockStart)
+                        .count();
+      elog("(PCH) findPCH('{0}') waiting {1}s for in-flight rebuild lock",
+           PCHFile, Waited);
+    }
     if (Res->ItemState.load(std::memory_order_acquire) ==
         PCHItem::State::Rebuild) {
-      Res->CV.wait(ItemLock, [&] {
+      auto WaitStart = std::chrono::steady_clock::now();
+      while (!Res->CV.wait_for(ItemLock, std::chrono::seconds(15), [&] {
         return Res->ItemState.load(std::memory_order_acquire) !=
                PCHItem::State::Rebuild;
-      });
+      })) {
+        auto Waited = std::chrono::duration_cast<std::chrono::seconds>(
+                          std::chrono::steady_clock::now() - WaitStart)
+                          .count();
+        elog("(PCH) findPCH('{0}') still waiting {1}s for State::Rebuild",
+             PCHFile, Waited);
+      }
     }
     if (Res->ItemState.load(std::memory_order_acquire) !=
         PCHItem::State::Valid)
