@@ -1316,6 +1316,130 @@ TEST(UnityPCHTests, GoToDefinitionBreadcrumbsAndUnityBoost) {
       pathEqual((**LocRes)[0].Definition->uri.file(), FooCpp));
 }
 
+TEST(UnityPCHTests, ChainedPCHPersistsNonFatalErrorsAndIndexesStdlib) {
+  struct CapturingLogger : public Logger {
+    std::mutex Mu;
+    std::string Output;
+    void log(Level L, const char *,
+             const llvm::formatv_object_base &Message) override {
+      std::lock_guard<std::mutex> G(Mu);
+      Output += indicator(L);
+      Output += ": ";
+      Output += Message.str();
+      Output += '\n';
+    }
+  } CapLogger;
+  LoggingSession LogGuard(CapLogger);
+
+  TempDir Tmp("chained-pch-stdlib-persist-test");
+  std::string BuildDir = Tmp.path("build");
+  std::string CoreStdafx = Tmp.path("src/core/stdafx.hpp");
+  std::string CoreImpl = Tmp.path("src/core/impl.cpp");
+  std::string AppStdafx = Tmp.path("src/app/stdafx.hpp");
+  std::string AppImpl = Tmp.path("src/app/impl.cpp");
+  std::string UnityCore = Tmp.path("src/unity_core.cpp");
+  std::string UnityApp = Tmp.path("src/unity_app.cpp");
+
+  writeFileText(CoreStdafx, "#pragma once\ninline int core_ok() { return 1; }\n");
+  writeFileText(CoreImpl, "int call_core() { return core_ok(); }\n");
+  // Level 2 chains onto Level 1 and triggers a non-fatal top-level error
+  // (-Werror=deprecated-declarations, which fires even with SkipFunctionBodies).
+  writeFileText(AppStdafx,
+                "#pragma once\n#include \"core/stdafx.hpp\"\n"
+                "#include <vector>\n"
+                "[[deprecated]] inline int old_api_val = 1;\n"
+                "inline int new_api_val = old_api_val;\n"
+                "inline int app_ok() { return core_ok() + new_api_val; }\n");
+  std::string AppImplCode = "int call_app() { return app_ok(); }\n";
+  writeFileText(AppImpl, AppImplCode);
+  writeFileText(UnityCore,
+                "#include \"core/stdafx.hpp\"\n#include \"core/impl.cpp\"\n");
+  writeFileText(UnityApp,
+                "#include \"app/stdafx.hpp\"\n#include \"app/impl.cpp\"\n");
+
+  llvm::json::Array DB;
+  for (const std::string &TU : {UnityCore, UnityApp}) {
+    DB.push_back(llvm::json::Object{
+        {"directory", BuildDir},
+        {"arguments", llvm::json::Array{"clang++", "-std=c++20",
+                                        "-Werror=deprecated-declarations",
+                                        "-I" + Tmp.path("src"), "-c", TU}},
+        {"file", TU},
+    });
+  }
+  writeFileText(Tmp.path("build/compile_commands.json"),
+                llvm::formatv("{0:2}", llvm::json::Value(std::move(DB))).str());
+
+  RealThreadsafeFS TFS;
+  DirectoryBasedGlobalCompilationDatabase::Options CDBOpts(TFS);
+  CDBOpts.CompileCommandsDir = BuildDir;
+  CDBOpts.ClangdCacheDir = "clangd_test";
+  auto BaseCDB =
+      std::make_unique<DirectoryBasedGlobalCompilationDatabase>(CDBOpts);
+  UnityProjectCDB UnityCDB(std::move(BaseCDB), TFS);
+  OverlayCDB MangledCDB(&UnityCDB, {}, CommandMangler::forTests());
+
+  // Session 1: Build and persist both Level 1 and Level 2 .pch_cache to disk
+  // (Level 2 persists despite non-fatal -Werror=deprecated-declarations).
+  ClangdServer::Options SOpts = ClangdServer::optsForTest();
+  SOpts.EnablePCH = true;
+  SOpts.StorePCHInMemory = true;
+  SOpts.PCHAlwaysWait = true;
+  SOpts.PCHDbgLog = true;
+  SOpts.WorkspaceRoot = Tmp.root();
+  SOpts.ClangdCacheDir = "clangd_test";
+  SOpts.PCHMaxConcurrency = 2;
+
+  {
+    ClangdServer Server(MangledCDB, TFS, SOpts);
+    Server.addDocument(AppImpl, AppImplCode, "1", WantDiagnostics::Yes);
+    ASSERT_TRUE(Server.blockUntilIdleForTest(30));
+  }
+
+  unsigned CacheFileCount = 0;
+  std::vector<std::string> Level2Caches;
+  for (const auto &Entry :
+       std::filesystem::recursive_directory_iterator(Tmp.root())) {
+    std::string P = Entry.path().string();
+    if (llvm::StringRef(P).ends_with(".pch_cache")) {
+      ++CacheFileCount;
+      if (llvm::StringRef(P).contains("app_stdafx"))
+        Level2Caches.push_back(P);
+    }
+  }
+  EXPECT_EQ(CacheFileCount, 2u);
+
+  // Session 2: Remove only Level 2's cache so Level 1 loads from .pch_cache
+  // and Level 2 rebuilds chained onto Level 1 while BuildDynamicSymbolIndex is
+  // enabled, exercising indexStdlib on a chained PCH CI.
+  for (const std::string &P : Level2Caches)
+    llvm::sys::fs::remove(P);
+
+  auto BaseCDB2 =
+      std::make_unique<DirectoryBasedGlobalCompilationDatabase>(CDBOpts);
+  UnityProjectCDB UnityCDB2(std::move(BaseCDB2), TFS);
+  OverlayCDB MangledCDB2(&UnityCDB2, {}, CommandMangler::forTests());
+  SOpts.BuildDynamicSymbolIndex = true;
+  {
+    ClangdServer Server2(MangledCDB2, TFS, SOpts);
+    Server2.addDocument(AppImpl, AppImplCode, "1", WantDiagnostics::Yes);
+    ASSERT_TRUE(Server2.blockUntilIdleForTest(30));
+  }
+
+  std::string Logs;
+  {
+    std::lock_guard<std::mutex> G(CapLogger.Mu);
+    Logs = CapLogger.Output;
+  }
+  EXPECT_THAT(Logs,
+              testing::Not(testing::HasSubstr(
+                  "Indexing standard library failed: bad CompilerInvocation")));
+  EXPECT_THAT(Logs, testing::HasSubstr("Indexing c++20 standard library"));
+  EXPECT_THAT(Logs, testing::HasSubstr("Persisting PCH cache"));
+  EXPECT_THAT(Logs, testing::HasSubstr("non-fatal error(s)"));
+  EXPECT_THAT(Logs, testing::HasSubstr("Attaching PCH"));
+}
+
 } // namespace
 } // namespace clangd
 } // namespace clang

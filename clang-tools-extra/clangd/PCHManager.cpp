@@ -1129,10 +1129,12 @@ bool PCHManager::rebuildPCH(shared_pch_item ShItem, FSType FS) {
     if (auto PCHCacheDir = getPCHCacheDirFor(NewSnapshot->Filename)) {
       llvm::StringRef DirRef = *PCHCacheDir;
       llvm::StringRef ItemFN = NewSnapshot->Filename;
-      while (!ItemFN.starts_with(DirRef) && !DirRef.empty())
+      while (!pathStartsWith(DirRef, ItemFN) && !DirRef.empty())
         DirRef = llvm::sys::path::parent_path(DirRef);
 
-      llvm::SmallString<128> CacheName(ItemFN.drop_front(DirRef.size()));
+      llvm::SmallString<128> CacheName(
+          ItemFN.size() >= DirRef.size() ? ItemFN.drop_front(DirRef.size())
+                                         : ItemFN);
       CacheName += ".pch_cache";
       std::replace(CacheName.begin(), CacheName.end(), '/', '_');
       std::replace(CacheName.begin(), CacheName.end(), '\\', '_');
@@ -1429,7 +1431,20 @@ bool PCHManager::rebuildPCH(shared_pch_item ShItem, FSType FS) {
       Item.Spec.PCHHeader, Item.Version);
 
   if (!Item.Dynamic && !FS && !PCHCachePath.empty() &&
-      !PreambleDiagsEngine->hasErrorOccurred()) {
+      !PreambleDiagsEngine->hasFatalErrorOccurred()) {
+    if (ErrorCount > 0) {
+      log("(PCH) Persisting PCH cache '{0}' despite {1} non-fatal error(s) "
+          "for {2}",
+          PCHCachePath, ErrorCount, Item.Spec.PCHHeader);
+      for (size_t I = 0; I < std::min<size_t>(CollectedErrors.size(), 3); ++I)
+        log("(PCH)   non-fatal error: {0}", CollectedErrors[I]);
+    } else if (DbgLog) {
+      log("(PCH) Persisting PCH cache '{0}' for {1}", PCHCachePath,
+          Item.Spec.PCHHeader);
+    } else {
+      vlog("(PCH) Persisting PCH cache '{0}' for {1}", PCHCachePath,
+           Item.Spec.PCHHeader);
+    }
     std::string Serialized;
     llvm::raw_string_ostream OS(Serialized);
     if (PCHItem::storeTo(OS, Item, CmdHash)) {
@@ -1460,6 +1475,13 @@ bool PCHManager::rebuildPCH(shared_pch_item ShItem, FSType FS) {
             }
           });
     }
+  } else if (!Item.Dynamic) {
+    const char *SkipReason =
+        PreambleDiagsEngine->hasFatalErrorOccurred()
+            ? "fatal error(s)"
+            : (FS ? "dirty/overlay VFS" : "empty cache path");
+    log("(PCH) Skipping disk cache for {0}: {1}", Item.Spec.PCHHeader,
+        SkipReason);
   }
   return true;
 }
@@ -1945,6 +1967,18 @@ bool PCHManager::PCHAccess::addPCH(CompilerInvocation *CI, FSType &VFS) const {
       new llvm::vfs::OverlayFileSystem(VFS));
   Overlay->pushOverlay(ItemSnapshot->MemFS);
   VFS = Overlay;
+
+  llvm::StringRef TargetFile =
+      !CI->getFrontendOpts().Inputs.empty()
+          ? CI->getFrontendOpts().Inputs[0].getFile()
+          : llvm::StringRef("<unknown>");
+  if (PCHManager::DbgLog) {
+    log("(PCH) Attaching PCH '{0}' (Version {1}) to '{2}'",
+        ItemSnapshot->Filename, ItemSnapshot->Version, TargetFile);
+  } else {
+    vlog("(PCH) Attaching PCH '{0}' (Version {1}) to '{2}'",
+         ItemSnapshot->Filename, ItemSnapshot->Version, TargetFile);
+  }
   return true;
 }
 

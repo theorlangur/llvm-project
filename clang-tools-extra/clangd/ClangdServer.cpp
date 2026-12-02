@@ -8,6 +8,7 @@
 
 #include "ClangdServer.h"
 #include "CodeComplete.h"
+#include "Compiler.h"
 #include "Config.h"
 #include "Diagnostics.h"
 #include "DumpAST.h"
@@ -33,6 +34,7 @@
 #include "refactor/Tweak.h"
 #include "support/Cancellation.h"
 #include "support/Context.h"
+#include "clang/Lex/PreprocessorOptions.h"
 #include "support/Logger.h"
 #include "support/MemoryTree.h"
 #include "support/ThreadsafeFS.h"
@@ -109,8 +111,17 @@ struct UpdateIndexCallbacks : public ParsingCallbacks {
     // This task is owned by Tasks, which outlives the TUScheduler and
     // therefore the UpdateIndexCallbacks.
     // We must be careful that the references we capture outlive TUScheduler.
-    auto Task = [LO(CI.getLangOpts()), Loc(std::move(Loc)),
-                 CI(std::make_unique<CompilerInvocation>(CI)),
+    auto StdLibCI = std::make_unique<CompilerInvocation>(CI);
+    // Chained PCH builds set ImplicitPCHInclude, CompilingPCH, ProgramAction,
+    // and SkipFunctionBodies; strip those so indexStandardLibrary sees a clean
+    // syntax-only invocation without project PCHs or forced umbrella includes.
+    disableUnsupportedOptions(*StdLibCI);
+    StdLibCI->getPreprocessorOpts().Includes.clear();
+    StdLibCI->getLangOpts().CompilingPCH = false;
+    StdLibCI->getLangOpts().IsHeaderFile = false;
+    StdLibCI->getFrontendOpts().SkipFunctionBodies = false;
+    auto Task = [LO(StdLibCI->getLangOpts()), Loc(std::move(Loc)),
+                 CI(std::move(StdLibCI)),
                  // External values that outlive ClangdServer
                  TFS(&TFS),
                  // Index outlives TUScheduler (declared first)
