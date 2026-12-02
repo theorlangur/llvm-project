@@ -1023,14 +1023,13 @@ UnityProjectCDB::loadConfig(PathRef SourceRoot) const {
 
 void UnityProjectCDB::onBaseCommandsChanged(
     const std::vector<std::string> &Files) {
-  std::vector<std::string> Affected = scanFiles(Files);
-  OnCommandChanged.broadcast(std::move(Affected));
+  scanFiles(Files);
+  OnCommandChanged.broadcast(Files);
 }
 
-std::vector<std::string>
-UnityProjectCDB::scanFiles(llvm::ArrayRef<std::string> Files) {
+void UnityProjectCDB::scanFiles(llvm::ArrayRef<std::string> Files) {
   if (!Opts.Enabled || !Base || Files.empty())
-    return {Files.begin(), Files.end()};
+    return;
 
   std::string SourceRoot;
   if (auto PI = Base->getProjectInfo(Files.front()))
@@ -1147,7 +1146,7 @@ UnityProjectCDB::scanFiles(llvm::ArrayRef<std::string> Files) {
     }
     if (FirstForRoot)
       OnPCHAnnounce.broadcast({});
-    return {Files.begin(), Files.end()};
+    return;
   }
 
   for (UnityEntry &U : UnityEntries)
@@ -1309,22 +1308,6 @@ UnityProjectCDB::scanFiles(llvm::ArrayRef<std::string> Files) {
     }
   }
 
-  std::vector<std::string> AffectedFiles;
-  llvm::StringSet<> SeenAffected;
-  auto AddAffected = [&](PathRef P) {
-    std::string Norm = normalizePath(P);
-    if (SeenAffected.insert(Norm).second)
-      AffectedFiles.push_back(std::move(Norm));
-  };
-  for (const std::string &F : Files)
-    AddAffected(F);
-  for (const auto &P : NewCppToInfo)
-    AddAffected(P.first());
-  for (const auto &P : NewHeaderToInfo)
-    AddAffected(P.first());
-  for (const std::string &S : OrderedStdafxs)
-    AddAffected(S);
-
   {
     std::unique_lock<std::shared_mutex> Lock(Mu);
     for (auto &P : NewUnityToPCH)
@@ -1366,7 +1349,6 @@ UnityProjectCDB::scanFiles(llvm::ArrayRef<std::string> Files) {
       AnnouncedStaticPCHs.size(), UnityEntries.size(), NewCppToInfo.size(),
       NewHeaderToInfo.size());
   OnPCHAnnounce.broadcast(std::move(AnnouncedStaticPCHs));
-  return AffectedFiles;
 }
 
 void UnityProjectCDB::replayPCHAnnounce() const {
@@ -1399,20 +1381,22 @@ void UnityProjectCDB::notifyFileChanged(PathRef File) {
 
   std::string Norm = normalizePath(File);
   std::vector<std::string> ToRescan;
+  bool ShouldBroadcastCDB = false;
   {
     std::shared_lock<std::shared_mutex> Lock(Mu);
     bool IsTrackedConfig =
         !LoadedConfigPath.empty() && pathEqual(Norm, LoadedConfigPath);
-    if (!TrackedUmbrellas.contains(Norm) && !UnityToPCH.contains(Norm) &&
-        !IsTrackedConfig)
+    bool IsTrackedUnity = UnityToPCH.contains(Norm);
+    if (!TrackedUmbrellas.contains(Norm) && !IsTrackedUnity && !IsTrackedConfig)
       return;
+    ShouldBroadcastCDB = IsTrackedConfig || IsTrackedUnity;
     ToRescan = LastScannedFiles;
   }
   if (!ToRescan.empty()) {
     log("(UnityCDB) File {0} changed; refreshing unity/PCH mappings", Norm);
-    std::vector<std::string> Affected = scanFiles(ToRescan);
-    if (!Affected.empty())
-      OnCommandChanged.broadcast(std::move(Affected));
+    scanFiles(ToRescan);
+    if (ShouldBroadcastCDB)
+      OnCommandChanged.broadcast(ToRescan);
   }
 }
 

@@ -657,7 +657,7 @@ public:
 
   TUScheduler::FileStats stats() const;
   bool isASTCached() const;
-  void reparseAfterPCH();
+  void reparseAfterPCH(bool OnlyIfCommandChanged = false);
 
 private:
   // Details of an update request that are relevant to scheduling.
@@ -1034,7 +1034,7 @@ void ASTWorker::runWithAST(
   startTask(Name, std::move(Task), /*Update=*/std::nullopt, Invalidation);
 }
 
-void ASTWorker::reparseAfterPCH() {
+void ASTWorker::reparseAfterPCH(bool OnlyIfCommandChanged) {
   if (RunSync) {
     {
       std::lock_guard<std::mutex> Lock(Mutex);
@@ -1042,7 +1042,7 @@ void ASTWorker::reparseAfterPCH() {
         return;
     }
   }
-  auto Task = [this]() {
+  auto Task = [this, OnlyIfCommandChanged]() {
     ParseInputs Inputs;
     {
       std::lock_guard<std::mutex> Lock(Mutex);
@@ -1070,6 +1070,8 @@ void ASTWorker::reparseAfterPCH() {
       CmdChanged = (FileInputs.CompileCommand != Inputs.CompileCommand);
       FileInputs.CompileCommand = Inputs.CompileCommand;
     }
+    if (OnlyIfCommandChanged && !CmdChanged)
+      return;
     if (CmdChanged)
       Inputs.ForceRebuild = true;
 
@@ -1848,7 +1850,8 @@ void TUScheduler::remove(PathRef File) {
 
 void TUScheduler::reparseAfterPCH(
     llvm::function_ref<bool(PathRef File, const tooling::CompileCommand &Cmd)>
-        Filter) {
+        Filter,
+    bool OnlyIfCommandChanged) {
   std::vector<std::pair<std::string, std::shared_ptr<ASTWorker>>> Snapshot;
   {
     std::lock_guard<std::mutex> Lock(FilesMu);
@@ -1859,7 +1862,7 @@ void TUScheduler::reparseAfterPCH(
   }
   for (auto &Entry : Snapshot) {
     if (Filter(Entry.first, Entry.second->getCurrentCompileCommand()))
-      Entry.second->reparseAfterPCH();
+      Entry.second->reparseAfterPCH(OnlyIfCommandChanged);
   }
 }
 

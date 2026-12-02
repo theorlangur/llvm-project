@@ -277,10 +277,12 @@ public:
   void remove(PathRef File);
 
   /// Schedule asynchronous reparses for tracked open files matching \p Filter
-  /// after a PCH rebuild wave completed. Safe to call from background threads.
+  /// after a PCH rebuild wave or CDB change completed. Safe to call from
+  /// background threads.
   void reparseAfterPCH(
       llvm::function_ref<bool(PathRef File, const tooling::CompileCommand &Cmd)>
-          Filter);
+          Filter,
+      bool OnlyIfCommandChanged = false);
 
   /// Schedule an async task with no dependencies.
   /// Path may be empty (it is used only to set the Context).

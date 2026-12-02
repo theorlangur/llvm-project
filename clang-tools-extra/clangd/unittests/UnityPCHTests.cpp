@@ -996,6 +996,13 @@ TEST(UnityPCHTests, CompileCommandsFlagUpdatePropagatesToUnityCppAndOpenFiles) {
   UnityProjectCDB UnityCDB(std::move(BaseCDB), TFS);
   OverlayCDB MangledCDB(&UnityCDB, {}, CommandMangler::forTests());
 
+  std::mutex BroadcastMu;
+  std::vector<std::string> BroadcastFiles;
+  auto CDBSub = MangledCDB.watch([&](const std::vector<std::string> &Files) {
+    std::lock_guard<std::mutex> G(BroadcastMu);
+    llvm::append_range(BroadcastFiles, Files);
+  });
+
   struct DiagCapture : public ClangdServer::Callbacks {
     std::mutex Mu;
     llvm::StringMap<std::vector<Diag>> DiagsByFile;
@@ -1049,6 +1056,18 @@ TEST(UnityPCHTests, CompileCommandsFlagUpdatePropagatesToUnityCppAndOpenFiles) {
         EXPECT_NE(D.Severity, DiagnosticsEngine::Error)
             << F << ": " << D.Message;
       }
+    }
+  }
+
+  // Ensure OnCommandChanged only broadcasts real compile_commands.json TUs
+  // (never synthesized unity-included .cpp or stdafx headers).
+  {
+    std::lock_guard<std::mutex> G(BroadcastMu);
+    EXPECT_THAT(BroadcastFiles, testing::Contains(UnityApp));
+    EXPECT_THAT(BroadcastFiles, testing::Contains(Standalone));
+    for (const std::string &F : BroadcastFiles) {
+      EXPECT_FALSE(pathEqual(F, AppImpl)) << "Unexpected broadcast for " << F;
+      EXPECT_FALSE(pathEqual(F, AppStdafx)) << "Unexpected broadcast for " << F;
     }
   }
 }

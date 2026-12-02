@@ -331,30 +331,15 @@ ClangdServer::ClangdServer(const GlobalCompilationDatabase &CDB,
   CDBChanged = CDB.watch([this](const std::vector<std::string> &ChangedFiles) {
     if (!WorkScheduler || ChangedFiles.empty())
       return;
-    llvm::StringSet<> ChangedSet;
-    for (const std::string &F : ChangedFiles) {
-      llvm::SmallString<256> Buf(F);
-      llvm::sys::path::native(Buf);
-      llvm::sys::path::remove_dots(Buf, /*remove_dot_dot=*/true);
-      ChangedSet.insert(normalizePathDriveLetter(Buf, false));
-      ChangedSet.insert(normalizePathDriveLetter(Buf, true));
-    }
     WorkScheduler->reparseAfterPCH(
-        [this, &ChangedSet](PathRef OpenFile,
-                            const tooling::CompileCommand &CurCmd) {
-          llvm::SmallString<256> Buf(OpenFile);
-          llvm::sys::path::native(Buf);
-          llvm::sys::path::remove_dots(Buf, /*remove_dot_dot=*/true);
-          std::string Norm = normalizePathDriveLetter(Buf, false);
-          if (!ChangedSet.contains(Norm) &&
-              !ChangedSet.contains(normalizePathDriveLetter(Buf, true)))
-            return false;
-          // Skip redundant reparses during initial CDB discovery if the open
-          // worker already picked up the exact same compile command.
-          if (auto FreshCmd = this->CDB.getCompileCommand(OpenFile))
-            return *FreshCmd != CurCmd;
+        [this](PathRef OpenFile, const tooling::CompileCommand &CurCmd) {
+          if (auto FreshCmd = this->CDB.getCompileCommand(OpenFile)) {
+            if (FreshCmd->Heuristic.empty())
+              return *FreshCmd != CurCmd;
+          }
           return true;
-        });
+        },
+        /*OnlyIfCommandChanged=*/true);
   });
   // Adds an index to the stack, at higher priority than existing indexes.
   auto AddIndex = [&](SymbolIndex *Idx) {

@@ -74,8 +74,7 @@ public:
   void replayPCHAnnounce() const override;
 
   /// Explicitly scans \p Files (used by CDB broadcast watcher and unit tests).
-  /// Returns all original and synthesized files affected by the scan.
-  std::vector<std::string> scanFiles(llvm::ArrayRef<std::string> Files);
+  void scanFiles(llvm::ArrayRef<std::string> Files);
 
   /// Re-scans mappings if \p File is a tracked unity TU, umbrella header,
   /// config file, or compilation database file.
