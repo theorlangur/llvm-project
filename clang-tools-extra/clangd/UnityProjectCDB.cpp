@@ -1371,29 +1371,70 @@ void UnityProjectCDB::revalidateChangedCDBFile(PathRef File) const {
 }
 
 void UnityProjectCDB::notifyFileChanged(PathRef File) {
-  llvm::StringRef FName = llvm::sys::path::filename(File);
-  if (FName.equals_insensitive("compile_commands.json") ||
-      FName.equals_insensitive("compile_flags.txt")) {
-    if (Base)
-      Base->revalidateChangedCDBFile(File);
+  std::string FileStr = File.str();
+  notifyFilesChanged(llvm::ArrayRef<std::string>(FileStr),
+                     /*RevalidateCDB=*/true);
+}
+
+void UnityProjectCDB::notifyFilesChanged(llvm::ArrayRef<std::string> Files,
+                                         bool RevalidateCDB) {
+  if (Files.empty())
     return;
+
+  llvm::StringSet<> SeenCDB;
+  std::vector<std::string> UniqueNonCDB;
+  llvm::StringSet<> SeenNonCDB;
+  for (const std::string &RawFile : Files) {
+    llvm::StringRef FName = llvm::sys::path::filename(RawFile);
+    if (FName.equals_insensitive("compile_commands.json") ||
+        FName.equals_insensitive("compile_flags.txt")) {
+      if (RevalidateCDB && Base) {
+        std::string Norm = normalizePath(RawFile);
+        if (SeenCDB.insert(Norm).second)
+          Base->revalidateChangedCDBFile(Norm);
+      }
+      continue;
+    }
+    std::string Norm = normalizePath(RawFile);
+    if (SeenNonCDB.insert(Norm).second)
+      UniqueNonCDB.push_back(std::move(Norm));
   }
 
-  std::string Norm = normalizePath(File);
+  if (UniqueNonCDB.empty())
+    return;
+
   std::vector<std::string> ToRescan;
   bool ShouldBroadcastCDB = false;
+  std::string TriggerFile;
   {
     std::shared_lock<std::shared_mutex> Lock(Mu);
-    bool IsTrackedConfig =
-        !LoadedConfigPath.empty() && pathEqual(Norm, LoadedConfigPath);
-    bool IsTrackedUnity = UnityToPCH.contains(Norm);
-    if (!TrackedUmbrellas.contains(Norm) && !IsTrackedUnity && !IsTrackedConfig)
+    bool NeedsRescan = false;
+    for (const std::string &Norm : UniqueNonCDB) {
+      bool IsTrackedConfig =
+          !LoadedConfigPath.empty() && pathEqual(Norm, LoadedConfigPath);
+      bool IsTrackedUnity = UnityToPCH.contains(Norm);
+      bool IsTrackedUmbrella = TrackedUmbrellas.contains(Norm);
+      if (IsTrackedUmbrella || IsTrackedUnity || IsTrackedConfig) {
+        if (!NeedsRescan) {
+          TriggerFile = Norm;
+          NeedsRescan = true;
+        }
+        if (IsTrackedConfig || IsTrackedUnity)
+          ShouldBroadcastCDB = true;
+      }
+    }
+    if (!NeedsRescan)
       return;
-    ShouldBroadcastCDB = IsTrackedConfig || IsTrackedUnity;
     ToRescan = LastScannedFiles;
   }
   if (!ToRescan.empty()) {
-    log("(UnityCDB) File {0} changed; refreshing unity/PCH mappings", Norm);
+    if (UniqueNonCDB.size() == 1)
+      log("(UnityCDB) File {0} changed; refreshing unity/PCH mappings",
+          TriggerFile);
+    else
+      log("(UnityCDB) {0} file(s) changed (e.g. {1}); refreshing unity/PCH "
+          "mappings",
+          UniqueNonCDB.size(), TriggerFile);
     scanFiles(ToRescan);
     if (ShouldBroadcastCDB)
       OnCommandChanged.broadcast(ToRescan);

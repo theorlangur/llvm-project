@@ -458,8 +458,10 @@ public:
       // dead-lock as we are blocking the caller thread, while builds continue
       // on preamble thread.
       ReqCV.wait(Lock, [this] {
-        return !NextReq || NextReq->WantDiags != WantDiagnostics::Yes;
+        return Done || !NextReq || NextReq->WantDiags != WantDiagnostics::Yes;
       });
+      if (Done)
+        return;
       NextReq = std::move(Req);
     }
     // Let the worker thread know there's a request, notify_one is safe as there
@@ -679,6 +681,11 @@ private:
                            ParseInputs Inputs, std::vector<Diag> CIDiags);
 
   void updateASTSignals(ParsedAST &AST);
+  template <typename Fn> void publishIfAllowed(Fn &&F) const {
+    std::lock_guard<std::mutex> Lock(PublishMu);
+    if (CanPublishResults)
+      F();
+  }
 
   // Must be called exactly once on processing thread. Will return after
   // stop() is called on a separate thread and all pending requests are
@@ -758,7 +765,7 @@ private:
   mutable std::condition_variable PreambleCV;
   /// Guards the callback that publishes results of AST-related computations
   /// (diagnostics) and file statuses.
-  std::mutex PublishMu;
+  mutable std::mutex PublishMu;
   // Used to prevent remove document + add document races that lead to
   // out-of-order callbacks for publishing results of onMainAST callback.
   //
@@ -1046,8 +1053,14 @@ void ASTWorker::reparseAfterPCH(bool OnlyIfCommandChanged) {
     ParseInputs Inputs;
     {
       std::lock_guard<std::mutex> Lock(Mutex);
+      if (Done)
+        return;
       Inputs = FileInputs;
     }
+    bool Allowed = false;
+    publishIfAllowed([&] { Allowed = true; });
+    if (!Allowed)
+      return;
     auto Cmd = CDB.getCompileCommand(FileName);
     if (!Cmd || !isReliable(*Cmd)) {
       std::string ProxyFile = HeaderIncluders.get(FileName);
@@ -1096,7 +1109,7 @@ void ASTWorker::reparseAfterPCH(bool OnlyIfCommandChanged) {
       PreambleCV.notify_all();
       generateDiagnostics(std::move(Invocation), std::move(Inputs),
                           std::move(CompilerInvocationDiags));
-      Callbacks.onPreamblePublished(FileName);
+      publishIfAllowed([&] { Callbacks.onPreamblePublished(FileName); });
       return;
     }
 
@@ -1170,7 +1183,7 @@ void PreambleThread::build(Request Req) {
                            LatestBuild, std::move(Req.CIDiags),
                            std::move(Req.WantDiags));
     if (!ReusedPreamble)
-      Callbacks.onPreamblePublished(FileName);
+      ASTPeer.publishIfAllowed([&] { Callbacks.onPreamblePublished(FileName); });
   });
 
   if (!LatestBuild || Inputs.ForceRebuild) {

@@ -780,8 +780,11 @@ void ClangdLSPServer::onDocumentDidChange(
 void ClangdLSPServer::onDocumentDidSave(
     const DidSaveTextDocumentParams &Params) {
   PathRef File = Params.textDocument.uri.file();
-  if (UnityCDB)
-    UnityCDB->notifyFileChanged(File);
+  if (UnityCDB) {
+    std::string FileStr = File.str();
+    UnityCDB->notifyFilesChanged(llvm::ArrayRef<std::string>(FileStr),
+                                 /*RevalidateCDB=*/false);
+  }
   Server->onCDBFileChanged(File);
   if (Server->checkChangedFile(File))
     return;
@@ -789,9 +792,12 @@ void ClangdLSPServer::onDocumentDidSave(
 }
 
 void ClangdLSPServer::onFileEvent(const DidChangeWatchedFilesParams &Params) {
-  if (UnityCDB) {
+  if (UnityCDB && !Params.changes.empty()) {
+    std::vector<std::string> ChangedPaths;
+    ChangedPaths.reserve(Params.changes.size());
     for (const auto &Change : Params.changes)
-      UnityCDB->notifyFileChanged(Change.uri.file());
+      ChangedPaths.push_back(Change.uri.file().str());
+    UnityCDB->notifyFilesChanged(ChangedPaths, /*RevalidateCDB=*/false);
   }
   // We could also reparse all open files here. However:
   //  - this could be frequent, and revalidating all the preambles isn't free
@@ -1773,7 +1779,7 @@ void ClangdLSPServer::bindMethods(LSPBinder &Bind,
 }
 
 ClangdLSPServer::~ClangdLSPServer() {
-  IsBeingDestroyed = true;
+  IsBeingDestroyed.store(true, std::memory_order_release);
   // Explicitly destroy ClangdServer first, blocking on threads it owns.
   // This ensures they don't access any other members.
   Server.reset();
@@ -1835,6 +1841,8 @@ bool ClangdLSPServer::shouldRunCompletion(
 
 void ClangdLSPServer::onDiagnosticsReady(PathRef File, llvm::StringRef Version,
                                          llvm::ArrayRef<Diag> Diagnostics) {
+  if (IsBeingDestroyed.load(std::memory_order_acquire))
+    return;
   PublishDiagnosticsParams Notification;
   Notification.version = decodeVersion(Version);
   Notification.uri = URIForFile::canonicalize(File, /*TUPath=*/File);
@@ -1869,6 +1877,8 @@ void ClangdLSPServer::onDiagnosticsReady(PathRef File, llvm::StringRef Version,
 
 void ClangdLSPServer::onInactiveRegionsReady(
     PathRef File, std::vector<Range> InactiveRegions) {
+  if (IsBeingDestroyed.load(std::memory_order_acquire))
+    return;
   InactiveRegionsParams Notification;
   Notification.TextDocument = {URIForFile::canonicalize(File, /*TUPath=*/File)};
   Notification.InactiveRegions = std::move(InactiveRegions);
@@ -1878,6 +1888,8 @@ void ClangdLSPServer::onInactiveRegionsReady(
 
 void ClangdLSPServer::onBackgroundIndexProgress(
     const BackgroundQueue::Stats &Stats) {
+  if (IsBeingDestroyed.load(std::memory_order_acquire))
+    return;
   static const char ProgressToken[] = "backgroundIndexProgress";
 
   // The background index did some work, maybe we need to cleanup
@@ -1936,6 +1948,11 @@ void ClangdLSPServer::onBackgroundIndexProgress(
     CreateWorkDoneProgress(
         CreateRequest,
         [this, NotifyProgress](llvm::Expected<std::nullptr_t> E) {
+          if (IsBeingDestroyed.load(std::memory_order_acquire)) {
+            if (!E)
+              llvm::consumeError(E.takeError());
+            return;
+          }
           std::lock_guard<std::mutex> Lock(BackgroundIndexProgressMutex);
           if (E) {
             NotifyProgress(this->PendingBackgroundIndexProgress);
@@ -1955,7 +1972,7 @@ void ClangdLSPServer::onBackgroundIndexProgress(
 }
 
 void ClangdLSPServer::onFileUpdated(PathRef File, const TUStatus &Status) {
-  if (!SupportFileStatus)
+  if (IsBeingDestroyed.load(std::memory_order_acquire) || !SupportFileStatus)
     return;
   // FIXME: we don't emit "BuildingFile" and `RunningAction`, as these
   // two statuses are running faster in practice, which leads the UI constantly
@@ -1969,6 +1986,8 @@ void ClangdLSPServer::onFileUpdated(PathRef File, const TUStatus &Status) {
 }
 
 void ClangdLSPServer::onSemanticsMaybeChanged(PathRef File) {
+  if (IsBeingDestroyed.load(std::memory_order_acquire))
+    return;
   if (SemanticTokensRefresh) {
     SemanticTokensRefresh(NoParams{}, [](llvm::Expected<std::nullptr_t> E) {
       if (E)

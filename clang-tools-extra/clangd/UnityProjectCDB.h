@@ -80,6 +80,11 @@ public:
   /// config file, or compilation database file.
   void notifyFileChanged(PathRef File);
 
+  /// Coalesced batch version of notifyFileChanged for multi-file events
+  /// (e.g., workspace/didChangeWatchedFiles during branch switches).
+  void notifyFilesChanged(llvm::ArrayRef<std::string> Files,
+                          bool RevalidateCDB = true);
+
 private:
   struct CppMapping {
     tooling::CompileCommand Command;

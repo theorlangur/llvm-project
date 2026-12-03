@@ -37,6 +37,7 @@
 #include "clang/Lex/PreprocessorOptions.h"
 #include "support/Logger.h"
 #include "support/MemoryTree.h"
+#include "support/Path.h"
 #include "support/ThreadsafeFS.h"
 #include "support/Trace.h"
 #include "clang/Basic/Stack.h"
@@ -48,6 +49,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
@@ -394,9 +396,12 @@ ClangdServer::ClangdServer(const GlobalCompilationDatabase &CDB,
 }
 
 ClangdServer::~ClangdServer() {
-  // Disconnect callbacks before tearing down TUScheduler.
+  // Disconnect callbacks and wake any PCH waiters before tearing down
+  // TUScheduler and BackgroundIndex.
   CDBChanged = {};
   PCHWasBuild = {};
+  if (PrecompiledHeaderMgr)
+    PrecompiledHeaderMgr->stop();
   // Destroying TUScheduler first shuts down request threads that might
   // otherwise access members concurrently.
   // (Nobody can be using TUScheduler because we're on the main thread).
@@ -415,7 +420,8 @@ ClangdServer::~ClangdServer() {
 bool ClangdServer::checkChangedFile(PathRef File) {
   if (!PrecompiledHeaderMgr)
     return false;
-  auto FS = UseDirtyHeaders ? DraftMgr.asVFS() : TFS.view(std::nullopt);
+  auto FS = UseDirtyHeaders ? DraftMgr.asVFS()
+                            : IntrusiveRefCntPtr<llvm::vfs::FileSystem>{};
   return PrecompiledHeaderMgr->checkChangedFile(
       File, std::move(FS), /*Force=*/false, /*Immediate=*/true);
 }
@@ -1144,14 +1150,22 @@ void ClangdServer::outgoingCalls(
 }
 
 void ClangdServer::onFileEvent(const DidChangeWatchedFilesParams &Params) {
-  for (const auto &Change : Params.changes)
-    onCDBFileChanged(Change.uri.file());
-  if (PrecompiledHeaderMgr) {
-    auto FS = TFS.view(std::nullopt);
-    for (const auto &Change : Params.changes)
-      PrecompiledHeaderMgr->checkChangedFile(Change.uri.file(), FS,
-                                             /*Force=*/false,
-                                             /*Immediate=*/true);
+  std::vector<std::string> UniqueFiles;
+  llvm::StringSet<> Seen;
+  for (const auto &Change : Params.changes) {
+    llvm::SmallString<256> Buf(Change.uri.file());
+    llvm::sys::path::native(Buf);
+    llvm::sys::path::remove_dots(Buf, /*remove_dot_dot=*/true);
+    std::string Norm = normalizePathDriveLetter(Buf);
+    if (Seen.insert(Norm).second)
+      UniqueFiles.push_back(std::move(Norm));
+  }
+  for (const std::string &File : UniqueFiles)
+    onCDBFileChanged(File);
+  if (PrecompiledHeaderMgr && !UniqueFiles.empty()) {
+    PrecompiledHeaderMgr->checkChangedFiles(
+        UniqueFiles, IntrusiveRefCntPtr<llvm::vfs::FileSystem>{},
+        /*Force=*/false, /*Immediate=*/true);
   }
 }
 

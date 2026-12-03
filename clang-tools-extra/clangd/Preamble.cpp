@@ -635,7 +635,7 @@ buildPreamble(PathRef FileName, CompilerInvocation CI,
   if (PCHMgr) {
     PCH = PCHMgr->findPCH(FileName, Inputs.CompileCommand);
     if (PCH)
-      PCH.addPCH(&CI, VFS);
+      PCH.addPCH(&CI, VFS, /*HasDirtyOverlay=*/Inputs.DraftFS != nullptr);
   }
   auto StatCache = std::make_shared<PreambleFileStatusCache>(AbsFileName);
   auto StatCacheFS = StatCache->getProducingFS(VFS);

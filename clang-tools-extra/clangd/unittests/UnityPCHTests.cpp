@@ -6,6 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "ClangdLSPServer.h"
 #include "ClangdServer.h"
 #include "CompileCommands.h"
 #include "Compiler.h"
@@ -13,7 +14,10 @@
 #include "GlobalCompilationDatabase.h"
 #include "PCHManager.h"
 #include "ParsedAST.h"
+#include "Protocol.h"
+#include "SemanticHighlighting.h"
 #include "TUScheduler.h"
+#include "Transport.h"
 #include "URI.h"
 #include "UnityProjectCDB.h"
 #include "XRefs.h"
@@ -39,6 +43,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace clang {
@@ -1438,6 +1443,734 @@ TEST(UnityPCHTests, ChainedPCHPersistsNonFatalErrorsAndIndexesStdlib) {
   EXPECT_THAT(Logs, testing::HasSubstr("Persisting PCH cache"));
   EXPECT_THAT(Logs, testing::HasSubstr("non-fatal error(s)"));
   EXPECT_THAT(Logs, testing::HasSubstr("Attaching PCH"));
+}
+
+TEST(UnityPCHTests, ShutdownDuringCDBChangeReparseDoesNotCrashOrEmitLateCallbacks) {
+  TempDir Tmp("shutdown-cdb-race-test");
+  std::string BuildDir = Tmp.path("build");
+  std::string FndStdafx = Tmp.path("src/foundation/stdafx.hpp");
+  std::string FndImpl = Tmp.path("src/foundation/fnd.cpp");
+  std::string EngStdafx = Tmp.path("src/engine/stdafx.hpp");
+  std::string EngImpl = Tmp.path("src/engine/eng.cpp");
+  std::string AppStdafx = Tmp.path("src/app/stdafx.hpp");
+  std::string WorldHdr = Tmp.path("src/app/world.hpp");
+  std::string WorldCpp = Tmp.path("src/app/world.cpp");
+  std::string PlainCpp = Tmp.path("plain/widget.cpp");
+  std::string UnityFnd = Tmp.path("projects/foundation_unity.cpp");
+  std::string UnityEng = Tmp.path("projects/engine_unity.cpp");
+  std::string UnityApp = Tmp.path("projects/app_unity.cpp");
+
+  writeFileText(FndStdafx, "#pragma once\ninline int fnd_fn() { return 1; }\n");
+  writeFileText(FndImpl, "int use_fnd() { return fnd_fn(); }\n");
+  writeFileText(EngStdafx,
+                "#pragma once\n#include \"foundation/stdafx.hpp\"\n"
+                "inline int eng_fn() { return fnd_fn() + 1; }\n");
+  writeFileText(EngImpl, "int use_eng() { return eng_fn(); }\n");
+  writeFileText(AppStdafx,
+                "#pragma once\n#include \"engine/stdafx.hpp\"\n"
+                "#include \"app/world.hpp\"\n"
+                "inline int app_fn() { return eng_fn() + 1; }\n");
+  std::string WorldHdrCode =
+      "#pragma once\nstruct WorldVal { int get() const { return eng_fn(); } };\n";
+  std::string WorldCppCode =
+      "int call_world() {\n"
+      "#ifdef AURORA_EXPECT_DIAG\n"
+      "  static int probe = undefined_symbol;\n"
+      "#endif\n"
+      "  return WorldVal{}.get();\n"
+      "}\n";
+  std::string PlainCode =
+      "int plain_fn() {\n"
+      "#ifdef AURORA_EXPECT_DIAG\n"
+      "  return undefined_plain;\n"
+      "#else\n"
+      "  return 42;\n"
+      "#endif\n"
+      "}\n";
+  writeFileText(WorldHdr, WorldHdrCode);
+  writeFileText(WorldCpp, WorldCppCode);
+  writeFileText(PlainCpp, PlainCode);
+  writeFileText(UnityFnd,
+                "#include \"foundation/stdafx.hpp\"\n#include \"foundation/fnd.cpp\"\n");
+  writeFileText(UnityEng,
+                "#include \"engine/stdafx.hpp\"\n#include \"engine/eng.cpp\"\n");
+  writeFileText(UnityApp,
+                "#include \"app/stdafx.hpp\"\n#include \"app/world.cpp\"\n");
+
+  std::string CDBFile = Tmp.path("build/compile_commands.json");
+  auto WriteCDB = [&](bool WithDefine) {
+    llvm::json::Array DB;
+    for (const std::string &TU : {UnityFnd, UnityEng, UnityApp, PlainCpp}) {
+      llvm::json::Array Args{"clang++", "-std=c++20", "-I" + Tmp.path("src")};
+      if (WithDefine)
+        Args.push_back("-DAURORA_EXPECT_DIAG");
+      Args.push_back("-c");
+      Args.push_back(TU);
+      DB.push_back(llvm::json::Object{
+          {"directory", BuildDir},
+          {"arguments", std::move(Args)},
+          {"file", TU},
+      });
+    }
+    writeFileText(CDBFile,
+                  llvm::formatv("{0:2}", llvm::json::Value(std::move(DB))).str());
+  };
+
+  struct RaceCallbacks : public ClangdServer::Callbacks {
+    std::atomic<bool> DestroyFinished{false};
+    std::atomic<int> LatePostDestroyCallbacks{0};
+    std::atomic<int> WorldDiagsCount{0};
+
+    void recordPostDestroy() {
+      if (DestroyFinished.load(std::memory_order_acquire))
+        ++LatePostDestroyCallbacks;
+    }
+    void onDiagnosticsReady(PathRef File, llvm::StringRef,
+                            llvm::ArrayRef<Diag>) override {
+      recordPostDestroy();
+      if (llvm::sys::path::filename(File) == "world.cpp")
+        ++WorldDiagsCount;
+    }
+    void onBackgroundIndexProgress(const BackgroundQueue::Stats &) override {
+      recordPostDestroy();
+    }
+    void onFileUpdated(PathRef, const TUStatus &) override {
+      recordPostDestroy();
+    }
+    void onSemanticsMaybeChanged(PathRef) override { recordPostDestroy(); }
+    void onInactiveRegionsReady(PathRef, std::vector<Range>) override {
+      recordPostDestroy();
+    }
+  };
+
+  RealThreadsafeFS TFS;
+  for (int Iter = 0; Iter < 4; ++Iter) {
+    WriteCDB(/*WithDefine=*/false);
+    DirectoryBasedGlobalCompilationDatabase::Options CDBOpts(TFS);
+    CDBOpts.CompileCommandsDir = BuildDir;
+    CDBOpts.ClangdCacheDir = "clangd_test";
+    auto BaseCDB =
+        std::make_unique<DirectoryBasedGlobalCompilationDatabase>(CDBOpts);
+    UnityProjectCDB UnityCDB(std::move(BaseCDB), TFS);
+    OverlayCDB MangledCDB(&UnityCDB, {}, CommandMangler::forTests());
+
+    RaceCallbacks Callbacks;
+    ClangdServer::Options SOpts = ClangdServer::optsForTest();
+    SOpts.EnablePCH = true;
+    SOpts.StorePCHInMemory = true;
+    SOpts.PCHAlwaysWait = true;
+    SOpts.BuildDynamicSymbolIndex = true;
+    SOpts.BackgroundIndex = true;
+    SOpts.WorkspaceRoot = Tmp.root();
+    SOpts.ClangdCacheDir = "clangd_test";
+    SOpts.PCHMaxConcurrency = 2;
+
+    auto Server =
+        std::make_unique<ClangdServer>(MangledCDB, TFS, SOpts, &Callbacks);
+    Server->addDocument(WorldHdr, WorldHdrCode, "1", WantDiagnostics::Yes);
+    Server->addDocument(WorldCpp, WorldCppCode, "1", WantDiagnostics::Yes);
+    Server->addDocument(PlainCpp, PlainCode, "1", WantDiagnostics::Yes);
+    ASSERT_TRUE(Server->blockUntilIdleForTest(30));
+
+    // Toggle compile_commands.json and tear down immediately while CDB
+    // re-announce, PCH rebuild waves, IndexTasks, and ReparseAfterPCH are in
+    // flight.
+    WriteCDB(/*WithDefine=*/true);
+    DidChangeWatchedFilesParams CDBEvt;
+    CDBEvt.changes.push_back(
+        {URIForFile::canonicalize(CDBFile, CDBFile), FileChangeType::Changed});
+    int PrevWorldDiags = Callbacks.WorldDiagsCount.load();
+    Server->onFileEvent(CDBEvt);
+    for (int Wait = 0;
+         Wait < 100 && Callbacks.WorldDiagsCount.load() == PrevWorldDiags;
+         ++Wait) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    WriteCDB(/*WithDefine=*/false);
+    Server->onFileEvent(CDBEvt);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    Server.reset();
+    Callbacks.DestroyFinished.store(true, std::memory_order_release);
+
+    EXPECT_EQ(Callbacks.LatePostDestroyCallbacks.load(), 0)
+        << "Iteration " << Iter;
+  }
+
+  // Also verify full ClangdLSPServer shutdown (exact VS agent scenario):
+  // once `exit` ends Transport::loop(), ZERO outgoing notifications/calls
+  // (especially workspace/semanticTokens/refresh) may be sent during
+  // ~ClangdLSPServer().
+  for (int Iter = 0; Iter < 3; ++Iter) {
+    WriteCDB(/*WithDefine=*/false);
+    struct ScriptedTransport : public Transport {
+      std::function<llvm::Error(MessageHandler &)> RunFn;
+      std::atomic<bool> LoopExited{false};
+      std::atomic<int> PostExitOutgoing{0};
+      std::atomic<int> WorldDiags{0};
+      std::atomic<bool> ShutdownReplied{false};
+
+      void notify(llvm::StringRef Method, llvm::json::Value) override {
+        if (LoopExited.load(std::memory_order_acquire))
+          ++PostExitOutgoing;
+        if (Method == "textDocument/publishDiagnostics")
+          ++WorldDiags;
+      }
+      void call(llvm::StringRef, llvm::json::Value,
+                llvm::json::Value) override {
+        if (LoopExited.load(std::memory_order_acquire))
+          ++PostExitOutgoing;
+      }
+      void reply(llvm::json::Value ID,
+                 llvm::Expected<llvm::json::Value> Result) override {
+        if (!Result)
+          llvm::consumeError(Result.takeError());
+        if (LoopExited.load(std::memory_order_acquire))
+          ++PostExitOutgoing;
+        if (ID.getAsInteger() == 9)
+          ShutdownReplied.store(true, std::memory_order_release);
+      }
+      llvm::Error loop(MessageHandler &H) override { return RunFn(H); }
+    } Transp;
+
+    ClangdLSPServer::Options LspOpts;
+    LspOpts.UseDirBasedCDB = true;
+    LspOpts.UnityPCH = true;
+    LspOpts.EnablePCH = true;
+    LspOpts.StorePCHInMemory = true;
+    LspOpts.PCHAlwaysWait = true;
+    LspOpts.BuildDynamicSymbolIndex = true;
+    LspOpts.BackgroundIndex = true;
+    LspOpts.ClangdCacheDir = "clangd_test";
+    LspOpts.PCHMaxConcurrency = 2;
+
+    Transp.RunFn = [&](Transport::MessageHandler &H) -> llvm::Error {
+      H.onCall(
+          "initialize",
+          llvm::json::Object{
+              {"processId", 1},
+              {"rootUri", URI::createFile(Tmp.root()).toString()},
+              {"initializationOptions",
+               llvm::json::Object{{"compilationDatabasePath", BuildDir},
+                                  {"clangdFileStatus", true}}},
+              {"capabilities",
+               llvm::json::Object{
+                   {"workspace",
+                    llvm::json::Object{
+                        {"semanticTokens",
+                         llvm::json::Object{{"refreshSupport", true}}}}},
+                   {"window", llvm::json::Object{{"workDoneProgress", true}}}}},
+          },
+          0);
+      H.onNotify("initialized", llvm::json::Object{});
+      auto OpenDoc = [&](PathRef P, llvm::StringRef Text) {
+        H.onNotify("textDocument/didOpen",
+                   llvm::json::Object{
+                       {"textDocument",
+                        llvm::json::Object{
+                            {"uri", URI::createFile(P).toString()},
+                            {"languageId", "cpp"},
+                            {"version", 1},
+                            {"text", Text}}}});
+      };
+      OpenDoc(WorldHdr, WorldHdrCode);
+      OpenDoc(WorldCpp, WorldCppCode);
+      OpenDoc(PlainCpp, PlainCode);
+      H.onCall("sync", llvm::json::Object{}, 1);
+
+      WriteCDB(/*WithDefine=*/true);
+      H.onNotify("workspace/didChangeWatchedFiles",
+                 llvm::json::Object{
+                     {"changes",
+                      llvm::json::Array{llvm::json::Object{
+                          {"uri", URI::createFile(CDBFile).toString()},
+                          {"type", 2}}}}});
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      H.onCall("shutdown", llvm::json::Value(nullptr), 9);
+      H.onNotify("exit", llvm::json::Value(nullptr));
+      return llvm::Error::success();
+    };
+
+    {
+      auto LSP = std::make_unique<ClangdLSPServer>(Transp, TFS, LspOpts);
+      EXPECT_TRUE(LSP->run());
+      Transp.LoopExited.store(true, std::memory_order_release);
+      LSP.reset();
+    }
+    EXPECT_TRUE(Transp.ShutdownReplied.load());
+    EXPECT_EQ(Transp.PostExitOutgoing.load(), 0) << "LSP iteration " << Iter;
+  }
+}
+
+TEST(UnityPCHTests, DynamicPCHDoesNotLoopOnPostTargetHeaderEdit) {
+  struct CapturingLogger : public Logger {
+    std::mutex Mu;
+    std::string Output;
+    void log(Level L, const char *,
+             const llvm::formatv_object_base &Message) override {
+      std::lock_guard<std::mutex> G(Mu);
+      Output += indicator(L);
+      Output += ": ";
+      Output += Message.str();
+      Output += '\n';
+    }
+  } CapLogger;
+  LoggingSession LogGuard(CapLogger);
+
+  TempDir Tmp("dynpch-no-loop-test");
+  std::string BuildDir = Tmp.path("build");
+  std::string L1Stdafx = Tmp.path("src/l1/stdafx.hpp");
+  std::string L1Impl = Tmp.path("src/l1/impl.cpp");
+  std::string L2Before = Tmp.path("src/l2/before.hpp");
+  std::string L2Target = Tmp.path("src/l2/target.hpp");
+  std::string L2After = Tmp.path("src/l2/after.hpp");
+  std::string L2Stdafx = Tmp.path("src/l2/stdafx.hpp");
+  std::string L2Impl = Tmp.path("src/l2/impl.cpp");
+  std::string UnityL1 = Tmp.path("src/unity_l1.cpp");
+  std::string UnityL2 = Tmp.path("src/unity_l2.cpp");
+
+  writeFileText(L1Stdafx, "#pragma once\ninline int l1_fn() { return 10; }\n");
+  writeFileText(L1Impl, "int call_l1() { return l1_fn(); }\n");
+  std::string BeforeV1 = "#pragma once\ninline int before_fn() { return 12; }\n";
+  std::string TargetCode =
+      "#pragma once\nstruct TargetObj { int v = l1_fn() + before_fn(); };\n";
+  std::string AfterV1 = "#pragma once\ninline int after_fn() { return 123; }\n";
+  writeFileText(L2Before, BeforeV1);
+  writeFileText(L2Target, TargetCode);
+  writeFileText(L2After, AfterV1);
+  writeFileText(L2Stdafx,
+                "#pragma once\n#include \"l1/stdafx.hpp\"\n"
+                "#include \"l2/before.hpp\"\n"
+                "#include \"l2/target.hpp\"\n"
+                "#include \"l2/after.hpp\"\n");
+  writeFileText(L2Impl, "int call_l2() { return TargetObj{}.v + after_fn(); }\n");
+  writeFileText(UnityL1,
+                "#include \"l1/stdafx.hpp\"\n#include \"l1/impl.cpp\"\n");
+  writeFileText(UnityL2,
+                "#include \"l2/stdafx.hpp\"\n#include \"l2/impl.cpp\"\n");
+
+  llvm::json::Array DB;
+  for (const std::string &TU : {UnityL1, UnityL2}) {
+    DB.push_back(llvm::json::Object{
+        {"directory", BuildDir},
+        {"arguments", llvm::json::Array{"clang++", "-std=c++20",
+                                        "-I" + Tmp.path("src"), "-c", TU}},
+        {"file", TU},
+    });
+  }
+  writeFileText(Tmp.path("build/compile_commands.json"),
+                llvm::formatv("{0:2}", llvm::json::Value(std::move(DB))).str());
+
+  RealThreadsafeFS TFS;
+  DirectoryBasedGlobalCompilationDatabase::Options CDBOpts(TFS);
+  CDBOpts.CompileCommandsDir = BuildDir;
+  CDBOpts.ClangdCacheDir = "clangd_test";
+  auto BaseCDB =
+      std::make_unique<DirectoryBasedGlobalCompilationDatabase>(CDBOpts);
+  UnityProjectCDB UnityCDB(std::move(BaseCDB), TFS);
+  OverlayCDB MangledCDB(&UnityCDB, {}, CommandMangler::forTests());
+
+  struct DiagCapture : public ClangdServer::Callbacks {
+    std::mutex Mu;
+    llvm::StringMap<std::vector<Diag>> DiagsByFile;
+    void onDiagnosticsReady(PathRef File, llvm::StringRef,
+                            llvm::ArrayRef<Diag> Diagnostics) override {
+      std::lock_guard<std::mutex> G(Mu);
+      DiagsByFile[File].assign(Diagnostics.begin(), Diagnostics.end());
+    }
+  } Capture;
+
+  ClangdServer::Options SOpts = ClangdServer::optsForTest();
+  SOpts.EnablePCH = true;
+  SOpts.StorePCHInMemory = true;
+  SOpts.PCHAlwaysWait = true;
+  SOpts.PCHDbgLog = true;
+  SOpts.WorkspaceRoot = Tmp.root();
+  SOpts.ClangdCacheDir = "clangd_test";
+  SOpts.PCHMaxConcurrency = 2;
+
+  ClangdServer Server(MangledCDB, TFS, SOpts, &Capture);
+  Server.addDocument(L2Target, TargetCode, "1", WantDiagnostics::Yes);
+  ASSERT_TRUE(Server.blockUntilIdleForTest(30));
+
+  // Case A: Mutate after.hpp on disk by 1 byte WITHOUT notifying clangd.
+  // Because target.hpp's dynamic PCH stops before target.hpp, after.hpp must
+  // NOT be in target.hpp's WorkspaceIncludeSizes and must NOT trigger any
+  // mismatch or rebuild loop.
+  writeFileText(L2After, "#pragma once\ninline int after_fn() { return 12; }\n");
+  std::string TargetCodeV2 =
+      "#pragma once\nstruct TargetObj { int v = l1_fn() + before_fn() + 1; };\n";
+  Server.addDocument(L2Target, TargetCodeV2, "2", WantDiagnostics::Yes, false,
+                     /*AfterChange=*/true);
+  ASSERT_TRUE(Server.blockUntilIdleForTest(30));
+
+  auto GetSemTokens = [&](PathRef File) {
+    std::optional<llvm::Expected<std::vector<HighlightingToken>>> Out;
+    Server.semanticHighlights(
+        File, [&](llvm::Expected<std::vector<HighlightingToken>> R) {
+          Out.emplace(std::move(R));
+        });
+    EXPECT_TRUE(Server.blockUntilIdleForTest(30));
+    return Out;
+  };
+  auto TokensA = GetSemTokens(L2Target);
+  ASSERT_TRUE(TokensA && bool(*TokensA));
+  EXPECT_FALSE((*TokensA)->empty());
+
+  {
+    std::lock_guard<std::mutex> G(CapLogger.Mu);
+    EXPECT_THAT(CapLogger.Output,
+                testing::Not(testing::HasSubstr("skipping stale PCH")));
+  }
+
+  // Case B: Mutate before.hpp (which IS part of target.hpp's dynamic PCH) on
+  // disk by 1 byte before invalidation arrives, then edit target.hpp to force
+  // an AST build (bypassing IdleASTs). addPCH must reject once, invalidate &
+  // rebuild target.hpp's dynamic PCH in one wave, keep disk cache clean (never
+  // log dirty/overlay VFS when UseDirtyHeaders=false), and stop mismatching on
+  // subsequent requests.
+  writeFileText(L2Before,
+                "#pragma once\ninline int before_fn() { return 9; }\n");
+  std::string TargetCodeV3 =
+      "#pragma once\nstruct TargetObj { int v = l1_fn() + before_fn() + 2; };\n";
+  Server.addDocument(L2Target, TargetCodeV3, "3", WantDiagnostics::Yes, false,
+                     /*AfterChange=*/true);
+  auto TokensB1 = GetSemTokens(L2Target);
+  ASSERT_TRUE(TokensB1 && bool(*TokensB1));
+  EXPECT_FALSE((*TokensB1)->empty());
+  ASSERT_TRUE(Server.blockUntilIdleForTest(30));
+
+  size_t MismatchCountAfterFirst = 0;
+  {
+    std::lock_guard<std::mutex> G(CapLogger.Mu);
+    size_t Pos = 0;
+    while ((Pos = CapLogger.Output.find("skipping stale PCH", Pos)) !=
+           std::string::npos) {
+      ++MismatchCountAfterFirst;
+      Pos += 1;
+    }
+    EXPECT_EQ(MismatchCountAfterFirst, 1u);
+    EXPECT_THAT(CapLogger.Output,
+                testing::Not(testing::HasSubstr("dirty/overlay VFS")));
+  }
+
+  std::string TargetCodeV4 =
+      "#pragma once\nstruct TargetObj { int v = l1_fn() + before_fn() + 3; };\n";
+  Server.addDocument(L2Target, TargetCodeV4, "4", WantDiagnostics::Yes, false,
+                     /*AfterChange=*/true);
+  auto TokensB2 = GetSemTokens(L2Target);
+  ASSERT_TRUE(TokensB2 && bool(*TokensB2));
+  EXPECT_FALSE((*TokensB2)->empty());
+  {
+    std::lock_guard<std::mutex> G(CapLogger.Mu);
+    size_t MismatchCountAfterSecond = 0;
+    size_t Pos = 0;
+    while ((Pos = CapLogger.Output.find("skipping stale PCH", Pos)) !=
+           std::string::npos) {
+      ++MismatchCountAfterSecond;
+      Pos += 1;
+    }
+    EXPECT_EQ(MismatchCountAfterSecond, 1u);
+  }
+}
+
+TEST(UnityPCHTests, Layer2HeaderEditsAndSaveKeepDynamicPCHWorking) {
+  TempDir Tmp("l2-header-edits-save-test");
+  std::string BuildDir = Tmp.path("build");
+  std::string L1Stdafx = Tmp.path("src/l1/stdafx.hpp");
+  std::string L1Impl = Tmp.path("src/l1/impl.cpp");
+  std::string L2Before = Tmp.path("src/l2/before.hpp");
+  std::string L2Edited = Tmp.path("src/l2/edited.hpp");
+  std::string L2Stdafx = Tmp.path("src/l2/stdafx.hpp");
+  std::string L2Impl = Tmp.path("src/l2/impl.cpp");
+  std::string L3Stdafx = Tmp.path("src/l3/stdafx.hpp");
+  std::string L3App = Tmp.path("src/l3/app.cpp");
+  std::string UnityL1 = Tmp.path("src/unity_l1.cpp");
+  std::string UnityL2 = Tmp.path("src/unity_l2.cpp");
+  std::string UnityL3 = Tmp.path("src/unity_l3.cpp");
+
+  writeFileText(L1Stdafx, "#pragma once\ninline int l1_val() { return 7; }\n");
+  writeFileText(L1Impl, "int call_l1() { return l1_val(); }\n");
+  writeFileText(L2Before, "#pragma once\nstruct L2Base { int b = l1_val(); };\n");
+  std::string EditedV1 =
+      "#pragma once\n"
+      "struct EditedCls {\n"
+      "  L2Base base;\n"
+      "  int firstMethod() const { return base.b; }\n"
+      "};\n";
+  writeFileText(L2Edited, EditedV1);
+  writeFileText(L2Stdafx,
+                "#pragma once\n#include \"l1/stdafx.hpp\"\n"
+                "#include \"l2/before.hpp\"\n#include \"l2/edited.hpp\"\n");
+  writeFileText(L2Impl, "int call_l2() { return EditedCls{}.firstMethod(); }\n");
+  writeFileText(L3Stdafx, "#pragma once\n#include \"l2/stdafx.hpp\"\n");
+  writeFileText(L3App, "int call_l3() { return EditedCls{}.firstMethod(); }\n");
+  writeFileText(UnityL1,
+                "#include \"l1/stdafx.hpp\"\n#include \"l1/impl.cpp\"\n");
+  writeFileText(UnityL2,
+                "#include \"l2/stdafx.hpp\"\n#include \"l2/impl.cpp\"\n");
+  writeFileText(UnityL3,
+                "#include \"l3/stdafx.hpp\"\n#include \"l3/app.cpp\"\n");
+
+  llvm::json::Array DB;
+  for (const std::string &TU : {UnityL1, UnityL2, UnityL3}) {
+    DB.push_back(llvm::json::Object{
+        {"directory", BuildDir},
+        {"arguments", llvm::json::Array{"clang++", "-std=c++20",
+                                        "-I" + Tmp.path("src"), "-c", TU}},
+        {"file", TU},
+    });
+  }
+  writeFileText(Tmp.path("build/compile_commands.json"),
+                llvm::formatv("{0:2}", llvm::json::Value(std::move(DB))).str());
+
+  RealThreadsafeFS TFS;
+  DirectoryBasedGlobalCompilationDatabase::Options CDBOpts(TFS);
+  CDBOpts.CompileCommandsDir = BuildDir;
+  CDBOpts.ClangdCacheDir = "clangd_test";
+  auto BaseCDB =
+      std::make_unique<DirectoryBasedGlobalCompilationDatabase>(CDBOpts);
+  UnityProjectCDB UnityCDB(std::move(BaseCDB), TFS);
+  OverlayCDB MangledCDB(&UnityCDB, {}, CommandMangler::forTests());
+
+  struct DiagCapture : public ClangdServer::Callbacks {
+    std::mutex Mu;
+    llvm::StringMap<std::vector<Diag>> DiagsByFile;
+    void onDiagnosticsReady(PathRef File, llvm::StringRef,
+                            llvm::ArrayRef<Diag> Diagnostics) override {
+      std::lock_guard<std::mutex> G(Mu);
+      DiagsByFile[File].assign(Diagnostics.begin(), Diagnostics.end());
+    }
+  } Capture;
+
+  ClangdServer::Options SOpts = ClangdServer::optsForTest();
+  SOpts.EnablePCH = true;
+  SOpts.StorePCHInMemory = true;
+  SOpts.PCHAlwaysWait = true;
+  SOpts.UseDirtyHeaders = false;
+  SOpts.WorkspaceRoot = Tmp.root();
+  SOpts.ClangdCacheDir = "clangd_test";
+  SOpts.PCHMaxConcurrency = 2;
+
+  ClangdServer Server(MangledCDB, TFS, SOpts, &Capture);
+  Server.addDocument(L2Edited, EditedV1, "1", WantDiagnostics::Yes);
+  ASSERT_TRUE(Server.blockUntilIdleForTest(30));
+
+  auto VerifyHeaderHealthy = [&](Position HoverPos, llvm::StringRef Stage) {
+    {
+      std::lock_guard<std::mutex> G(Capture.Mu);
+      auto It = Capture.DiagsByFile.find(L2Edited);
+      ASSERT_NE(It, Capture.DiagsByFile.end()) << Stage;
+      for (const auto &D : It->second)
+        EXPECT_NE(D.Severity, DiagnosticsEngine::Error)
+            << Stage << ": " << D.Message;
+    }
+
+    std::optional<llvm::Expected<std::vector<HighlightingToken>>> Tokens;
+    Server.semanticHighlights(
+        L2Edited, [&](llvm::Expected<std::vector<HighlightingToken>> R) {
+          Tokens.emplace(std::move(R));
+        });
+    std::optional<llvm::Expected<std::optional<HoverInfo>>> Hover;
+    Server.findHover(
+        L2Edited, HoverPos,
+        [&](llvm::Expected<std::optional<HoverInfo>> R) {
+          Hover.emplace(std::move(R));
+        });
+    std::optional<llvm::Expected<std::vector<LocatedSymbol>>> Defs;
+    Server.locateSymbolAt(
+        L2Edited, HoverPos,
+        [&](llvm::Expected<std::vector<LocatedSymbol>> R) {
+          Defs.emplace(std::move(R));
+        });
+    ASSERT_TRUE(Server.blockUntilIdleForTest(30)) << Stage;
+
+    ASSERT_TRUE(Tokens && bool(*Tokens)) << Stage;
+    EXPECT_GT((*Tokens)->size(), 2u) << Stage;
+    ASSERT_TRUE(Hover && bool(*Hover)) << Stage;
+    EXPECT_TRUE((*Hover)->has_value()) << Stage;
+    ASSERT_TRUE(Defs && bool(*Defs)) << Stage;
+    EXPECT_FALSE((*Defs)->empty()) << Stage;
+  };
+
+  // Initial check on L2Base at line 2, col 3 (`L2Base`).
+  VerifyHeaderHealthy(Position{2, 3}, "initial open");
+
+  // Edit 1 & Edit 2 without saving yet (adding two new methods).
+  std::string EditedV2 =
+      "#pragma once\n"
+      "struct EditedCls {\n"
+      "  L2Base base;\n"
+      "  int firstMethod() const { return base.b; }\n"
+      "  int secondMethod() const { return l1_val(); }\n"
+      "};\n";
+  Server.addDocument(L2Edited, EditedV2, "2", WantDiagnostics::Yes, false,
+                     /*AfterChange=*/true);
+  std::string EditedV3 =
+      "#pragma once\n"
+      "struct EditedCls {\n"
+      "  L2Base base;\n"
+      "  int firstMethod() const { return base.b; }\n"
+      "  int secondMethod() const { return l1_val(); }\n"
+      "  int thirdMethod() const { return firstMethod() + secondMethod(); }\n"
+      "};\n";
+  Server.addDocument(L2Edited, EditedV3, "3", WantDiagnostics::Yes, false,
+                     /*AfterChange=*/true);
+  ASSERT_TRUE(Server.blockUntilIdleForTest(30));
+  VerifyHeaderHealthy(Position{2, 3}, "after 2nd edit");
+
+  // Simulate didSave: rebuilds L2/L3 static PCHs; must NOT brick L2Edited's
+  // dynamic PCH.
+  writeFileText(L2Edited, EditedV3);
+  UnityCDB.notifyFilesChanged(std::vector<std::string>{L2Edited},
+                              /*RevalidateCDB=*/false);
+  EXPECT_TRUE(Server.checkChangedFile(L2Edited));
+  ASSERT_TRUE(Server.blockUntilIdleForTest(30));
+  VerifyHeaderHealthy(Position{2, 3}, "after didSave");
+
+  // Edit 4 after save without :e (didClose/didOpen) must remain healthy.
+  std::string EditedV4 =
+      "#pragma once\n"
+      "struct EditedCls {\n"
+      "  L2Base base;\n"
+      "  int firstMethod() const { return base.b; }\n"
+      "  int secondMethod() const { return l1_val(); }\n"
+      "  int thirdMethod() const { return firstMethod() + secondMethod(); }\n"
+      "  int fourthMethod() const { return thirdMethod() + 1; }\n"
+      "};\n";
+  Server.addDocument(L2Edited, EditedV4, "4", WantDiagnostics::Yes, false,
+                     /*AfterChange=*/true);
+  ASSERT_TRUE(Server.blockUntilIdleForTest(30));
+  VerifyHeaderHealthy(Position{2, 3}, "after edit post-save");
+}
+
+TEST(UnityPCHTests, BranchSwitchBurstFileEventsCoalesceAndHandleDeletedHeader) {
+  TempDir Tmp("branch-switch-burst-test");
+  std::string BuildDir = Tmp.path("build");
+  std::string CoreVec3 = Tmp.path("src/core/vec3.hpp");
+  std::string CoreOptOld = Tmp.path("src/core/optional_old.hpp");
+  std::string CoreStdafx = Tmp.path("src/core/stdafx.hpp");
+  std::string CoreImpl = Tmp.path("src/core/impl.cpp");
+  std::string AppWorld = Tmp.path("src/app/world.hpp");
+  std::string AppImpl = Tmp.path("src/app/impl.cpp");
+  std::string UnityCore = Tmp.path("src/unity_core.cpp");
+  std::string UnityApp = Tmp.path("src/unity_app.cpp");
+
+  writeFileText(CoreVec3, "#pragma once\nstruct Vec3 { int x = 1; };\n");
+  writeFileText(CoreOptOld, "#pragma once\ninline int old_only() { return 5; }\n");
+  writeFileText(CoreStdafx,
+                "#pragma once\n#include \"core/vec3.hpp\"\n"
+                "#include \"core/optional_old.hpp\"\n");
+  writeFileText(CoreImpl, "int call_core() { return Vec3{}.x; }\n");
+  std::string WorldV1 =
+      "#pragma once\nstruct World { Vec3 v; int f() const { return v.x; } };\n";
+  std::string AppV1 = "int call_app() { return World{}.f(); }\n";
+  writeFileText(AppWorld, WorldV1);
+  writeFileText(AppImpl, AppV1);
+  writeFileText(UnityCore,
+                "#include \"core/stdafx.hpp\"\n#include \"core/impl.cpp\"\n");
+  writeFileText(UnityApp,
+                "#include \"app/stdafx.hpp\"\n#include \"app/impl.cpp\"\n");
+  // app/stdafx.hpp added cleanly:
+  std::string AppStdafx = Tmp.path("src/app/stdafx.hpp");
+  writeFileText(AppStdafx,
+                "#pragma once\n#include \"core/stdafx.hpp\"\n"
+                "#include \"app/world.hpp\"\n");
+
+  std::string CDBFile = Tmp.path("build/compile_commands.json");
+  auto WriteCDB = [&](bool BranchV2) {
+    llvm::json::Array DB;
+    for (const std::string &TU : {UnityCore, UnityApp}) {
+      llvm::json::Array Args{"clang++", "-std=c++20", "-I" + Tmp.path("src")};
+      if (BranchV2)
+        Args.push_back("-DBRANCH_V2=1");
+      Args.push_back("-c");
+      Args.push_back(TU);
+      DB.push_back(llvm::json::Object{
+          {"directory", BuildDir},
+          {"arguments", std::move(Args)},
+          {"file", TU},
+      });
+    }
+    writeFileText(CDBFile,
+                  llvm::formatv("{0:2}", llvm::json::Value(std::move(DB))).str());
+  };
+  WriteCDB(/*BranchV2=*/false);
+
+  RealThreadsafeFS TFS;
+  DirectoryBasedGlobalCompilationDatabase::Options CDBOpts(TFS);
+  CDBOpts.CompileCommandsDir = BuildDir;
+  CDBOpts.ClangdCacheDir = "clangd_test";
+  auto BaseCDB =
+      std::make_unique<DirectoryBasedGlobalCompilationDatabase>(CDBOpts);
+  UnityProjectCDB UnityCDB(std::move(BaseCDB), TFS);
+  OverlayCDB MangledCDB(&UnityCDB, {}, CommandMangler::forTests());
+
+  struct DiagCapture : public ClangdServer::Callbacks {
+    std::mutex Mu;
+    llvm::StringMap<std::vector<Diag>> DiagsByFile;
+    void onDiagnosticsReady(PathRef File, llvm::StringRef,
+                            llvm::ArrayRef<Diag> Diagnostics) override {
+      std::lock_guard<std::mutex> G(Mu);
+      DiagsByFile[File].assign(Diagnostics.begin(), Diagnostics.end());
+    }
+  } Capture;
+
+  ClangdServer::Options SOpts = ClangdServer::optsForTest();
+  SOpts.EnablePCH = true;
+  SOpts.StorePCHInMemory = true;
+  SOpts.PCHAlwaysWait = true;
+  SOpts.WorkspaceRoot = Tmp.root();
+  SOpts.ClangdCacheDir = "clangd_test";
+  SOpts.PCHMaxConcurrency = 2;
+
+  ClangdServer Server(MangledCDB, TFS, SOpts, &Capture);
+  Server.addDocument(AppWorld, WorldV1, "1", WantDiagnostics::Yes);
+  Server.addDocument(AppImpl, AppV1, "1", WantDiagnostics::Yes);
+  ASSERT_TRUE(Server.blockUntilIdleForTest(30));
+
+  // Simulate instant git branch switch: rewrite stdafx + vec3 + CDB, delete
+  // optional_old.hpp, and deliver all changes in one burst.
+  writeFileText(CoreVec3,
+                "#pragma once\nstruct Vec3 { int x = 1; int z = 2; };\n");
+  writeFileText(CoreStdafx,
+                "#pragma once\n#include \"core/vec3.hpp\"\n"
+                "inline int branch_v2() { return 7; }\n");
+  llvm::sys::fs::remove(CoreOptOld);
+  WriteCDB(/*BranchV2=*/true);
+
+  std::string WorldV2 =
+      "#pragma once\n"
+      "struct World { Vec3 v; int f() const { return v.x + v.z + branch_v2() + BRANCH_V2; } };\n";
+  writeFileText(AppWorld, WorldV2);
+
+  std::vector<std::string> BurstFiles = {CoreVec3, CoreOptOld, CoreStdafx,
+                                         CoreStdafx, CDBFile};
+  UnityCDB.notifyFilesChanged(BurstFiles, /*RevalidateCDB=*/false);
+  DidChangeWatchedFilesParams Evt;
+  Evt.changes.push_back(
+      {URIForFile::canonicalize(CoreVec3, CoreVec3), FileChangeType::Changed});
+  Evt.changes.push_back(
+      {URIForFile::canonicalize(CoreOptOld, CoreOptOld), FileChangeType::Deleted});
+  Evt.changes.push_back(
+      {URIForFile::canonicalize(CoreStdafx, CoreStdafx), FileChangeType::Changed});
+  Evt.changes.push_back(
+      {URIForFile::canonicalize(CoreStdafx, CoreStdafx), FileChangeType::Changed});
+  Evt.changes.push_back(
+      {URIForFile::canonicalize(CDBFile, CDBFile), FileChangeType::Changed});
+  Server.onFileEvent(Evt);
+  Server.addDocument(AppWorld, WorldV2, "2", WantDiagnostics::Yes, false,
+                     /*AfterChange=*/true);
+
+  ASSERT_TRUE(Server.blockUntilIdleForTest(30));
+
+  std::lock_guard<std::mutex> G(Capture.Mu);
+  for (const auto &F : {AppWorld, AppImpl}) {
+    auto It = Capture.DiagsByFile.find(F);
+    ASSERT_NE(It, Capture.DiagsByFile.end()) << "Missing diags for " << F;
+    for (const auto &D : It->second)
+      EXPECT_NE(D.Severity, DiagnosticsEngine::Error) << F << ": " << D.Message;
+  }
 }
 
 } // namespace

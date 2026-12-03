@@ -140,7 +140,10 @@ class PCHManager {
     bool isAnyIncludeStateDifferent(FSType &VFS, PathRef WorkspaceRoot,
                                     PathRef SourceRoot);
     void updateIncludeStates(FSType &VFS, PathRef WorkspaceRoot,
-                             PathRef SourceRoot);
+                             PathRef SourceRoot,
+                             const std::vector<std::string> &StaticIncludes,
+                             const llvm::StringSet<> &DynIncludes,
+                             PathRef SelfHeader);
 
     PCHSnapshotPtr getSnapshot() const {
       std::lock_guard<std::mutex> G(SnapshotMu);
@@ -171,11 +174,15 @@ class PCHManager {
     llvm::StringSet<> DynamicIncludes;
 
     std::atomic<State> ItemState{State::Rebuild};
+    std::atomic<bool> Retired{false};
     int Version = 0;
-    uint64_t LastCmdHash = 0;
+    std::atomic<uint64_t> LastCmdHash{0};
     bool Dynamic = false;
     std::atomic<uint64_t> LastUsedSeq{0};
 
+    // Strict leaf mutex guarding Includes, DynamicIncludes, DependOnMe,
+    // IdependOn, and Spec updates. Never acquire another lock while holding MetaMu.
+    mutable std::mutex MetaMu;
     mutable std::shared_timed_mutex Lock;
     mutable std::condition_variable_any CV;
     mutable std::mutex SnapshotMu;
@@ -218,7 +225,8 @@ public:
     PCHAccess &operator=(const PCHAccess &) = delete;
     PCHAccess &operator=(PCHAccess &&) noexcept = default;
 
-    bool addPCH(CompilerInvocation *CI, FSType &VFS) const;
+    bool addPCH(CompilerInvocation *CI, FSType &VFS,
+                bool HasDirtyOverlay = false) const;
     llvm::StringRef filename() const { return ItemSnapshot->Filename; }
     int version() const { return ItemSnapshot->Version; }
 
@@ -239,8 +247,11 @@ public:
 
   std::optional<std::string> getPCHCacheDirFor(PathRef File) const;
 
+  void stop();
   bool checkChangedFile(PathRef File, FSType FS, bool Force = false,
                         bool Immediate = false);
+  bool checkChangedFiles(llvm::ArrayRef<std::string> Files, FSType FS,
+                         bool Force = false, bool Immediate = false);
   bool blockUntilIdle(Deadline D) const;
 
   PCHAccess findPCH(PathRef File, const tooling::CompileCommand &Cmd) const;
@@ -275,6 +286,9 @@ private:
   unsigned invalidateAffectedPCH(const std::vector<std::string> &ChangedFiles,
                                  FSType FS, bool CheckCommandHashes = false);
   bool dropSnapshotsForChangedFile(PathRef NormFile);
+  bool dropSnapshotsForChangedFiles(const std::vector<std::string> &NormFiles);
+  void invalidateStalePCH(shared_pch_item StaleItem, PathRef HdrPath,
+                          FSType OverlayFS);
   void rebuildInvalidatedPCH(FSType FS);
   void updateAllHeaders();
   bool rebuildPCH(shared_pch_item Item, FSType FS);
@@ -294,6 +308,7 @@ private:
   PCHQueue Queue;
 
   bool WaitForInit = true;
+  std::atomic<bool> ShuttingDown{false};
   std::atomic<bool> Initialized{false};
   mutable std::condition_variable_any InitCV;
 

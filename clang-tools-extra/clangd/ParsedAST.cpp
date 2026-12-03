@@ -459,7 +459,7 @@ ParsedAST::build(llvm::StringRef Filename, const ParseInputs &Inputs,
   CI->getFrontendOpts().DisableFree = false;
   if (PCH && *PCH) {
     Preamble = nullptr;
-    if (!PCH->addPCH(CI.get(), VFS))
+    if (!PCH->addPCH(CI.get(), VFS, /*HasDirtyOverlay=*/Inputs.DraftFS != nullptr))
       PCH = nullptr;
   }
   const PrecompiledPreamble *PreamblePCH =

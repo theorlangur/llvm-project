@@ -140,9 +140,10 @@ private:
             IncludeStructure Includes, include_cleaner::PragmaIncludes PI);
   Path TUPath;
   std::string Version;
-  // In-memory preambles must outlive the AST, it is important that this member
-  // goes before Clang and Action.
+  // In-memory preambles and PCHs must outlive the AST, so these members must
+  // come before Clang and Action.
   std::shared_ptr<const PreambleData> Preamble;
+  std::optional<PCHManager::PCHAccess> PCHAccessLifetime;
   // We store an "incomplete" FrontendAction (i.e. no EndSourceFile was called
   // on it) and CompilerInstance used to run it. That way we don't have to do
   // complex memory management of all Clang structures on our own. (They are
@@ -169,7 +170,6 @@ private:
   IncludeStructure Includes;
   include_cleaner::PragmaIncludes PI;
   std::unique_ptr<HeuristicResolver> Resolver;
-  std::optional<PCHManager::PCHAccess> PCHAccessLifetime;
 };
 
 } // namespace clangd
